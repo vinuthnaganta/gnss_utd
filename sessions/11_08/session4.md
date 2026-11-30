@@ -18,7 +18,7 @@
 4. Setup
    * Team Members Present: Vinuthna, Rishi
    * Setup Description: Phone static on ground, top of phone points North, clear sky view, walking distance 6m
-   * Walker: Vinuthna, Walking Speed: normal (~10 steps)
+   * Walker: Vinuthna, Walking Speed: normal (~10 steps), Height: 5ft or 1.52m
    * Direction: **North** East towards West
    * Tested: Distances 1m, 2m, and 4m with 5 passes each
 5. Files and Checklist (Appendix A)
