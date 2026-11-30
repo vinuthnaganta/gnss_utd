@@ -18,7 +18,7 @@
 4. Setup
    * Team Members Present: Vinuthna, Rishi
    * Setup Description: Phone static on ground, top of phone points North, clear sky view, walking distance 6m
-   * Walker: Vinuthna, Walking Speed: normal (~10 steps)
+   * Walker: Vinuthna, Walking Speed: normal (~10 steps), Height: 5ft or 1.52m
    * Direction: **North** East towards West, **East**: South towards North, **South**: East towards West, **West**: South towards North
    * Tested Directions: North, East, South, West at distances 1m and 4m with 5 passes each.
      * This means while the phone was facing North, the walker walked on the North, East, South, and West side of the phone.
