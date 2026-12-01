@@ -1,0 +1,4 @@
+*.mov
+*.MOV
+.venv/
+.idea/
