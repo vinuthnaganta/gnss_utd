@@ -67,16 +67,16 @@ def infer_condition(path: Path, df: pd.DataFrame) -> str:
         if not vals.empty:
             value = vals.mode().iloc[0]
             if value.lower() in {"calm day", "calm"}:
-                return "Calm Day"
+                return "Calm"
             if value.lower() in {"windy day", "windy"}:
-                return "Windy Day"
+                return "Windy"
             return value
 
     path_text = " ".join(part.lower() for part in path.parts)
     if "calm" in path_text:
-        return "Calm Day"
+        return "Calm"
     if "windy" in path_text:
-        return "Windy Day"
+        return "Windy"
 
     if "folder_detail" in df.columns:
         vals = df["folder_detail"].dropna().astype(str).str.strip()
