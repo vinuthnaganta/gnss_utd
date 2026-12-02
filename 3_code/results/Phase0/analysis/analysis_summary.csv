@@ -1,0 +1,11 @@
+,value
+input_csv_files,2
+usable_rows,186248
+source_sessions,2
+conditions,"Calm, Windy"
+plot_count,4
+signals_with_valid_1s_noise,124
+signals_without_valid_1s_noise,5
+trim_edge_seconds,35
+window_seconds,1.0
+minimum_samples_per_window,30
