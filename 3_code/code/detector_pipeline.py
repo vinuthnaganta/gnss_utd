@@ -745,7 +745,7 @@ def plot_threshold_tradeoff(comparison: pd.DataFrame, out: Path) -> None:
         xlabel="False-alarm episodes per hour",
         ylabel="Detection rate (%)",
         title=(
-            "Detection Rate vs. False Alarms per Hour\n"
+            "Detection Rate vs. False Alarms per Hour (detector_pipeline.py)\n"
             "Walking Phases 1–5"
         ),
     )

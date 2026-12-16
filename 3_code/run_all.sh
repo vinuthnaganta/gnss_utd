@@ -13,6 +13,8 @@ fi
 "$PYTHON" "$ROOT_DIR/3_code/code/skyplot_baseline.py"
 "$PYTHON" "$ROOT_DIR/3_code/code/make_labels.py" --version v2
 "$PYTHON" "$ROOT_DIR/3_code/code/shadow_table.py" --version v2
+"$PYTHON" "$ROOT_DIR/3_code/code/physics_plot.py" \
+    --input "$ROOT_DIR/3_code/results/analysis/shadow_tables/v2/shadow_table_per_signal.csv"
 "$PYTHON" "$ROOT_DIR/3_code/code/event_aligned.py" --version v2
 "$PYTHON" "$ROOT_DIR/3_code/code/detector_pipeline.py" \
     --label-version v2 \

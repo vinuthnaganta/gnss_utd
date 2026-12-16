@@ -39,5 +39,6 @@ Invoke-PipelineStep "parser.py"
 Invoke-PipelineStep "skyplot_baseline.py"
 Invoke-PipelineStep "make_labels.py" @("--version", "v2")
 Invoke-PipelineStep "shadow_table.py" @("--version", "v2")
+Invoke-PipelineStep "physics_plot.py" @("--input", (Join-Path $rootDirectory "3_code\results\analysis\shadow_tables\v2\shadow_table_per_signal.csv"))
 Invoke-PipelineStep "event_aligned.py" @("--version", "v2")
 Invoke-PipelineStep "detector_pipeline.py" @("--label-version", "v2", "--output-version", "v2")
