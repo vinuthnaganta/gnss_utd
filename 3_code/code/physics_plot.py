@@ -179,7 +179,7 @@ def plot_hit_or_miss(
     ax.set_xlim(min(distances) - 0.25, max(distances) + 0.25)
     ax.set_xlabel("Distance (m)")
     ax.set_ylabel("Elevation (degrees)")
-    ax.set_title(f"{phase}: GNSS signal hits and misses")
+    ax.set_title(f"{phase}: GNSS signal hits and misses (script: physics_plot.py)")
     ax.legend(title="Hit status", loc="best")
     ax.grid(True, alpha=0.2)
 
