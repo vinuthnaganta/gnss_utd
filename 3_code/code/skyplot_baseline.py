@@ -317,7 +317,7 @@ def calculate_baseline_tables(data: pd.DataFrame) -> tuple[pd.DataFrame, pd.Data
             )
             .reset_index()
         )
-        df["hit_threshold_3x_db"] = 3.0 * df["detection_floor_db"].clip(lower=0.15)
+        df["hit_threshold_3x_db"] = 3.0 * df["detection_floor_db"]
         return df
 
     per_condition = summarize(["condition", CONST_COL, SVID_COL, BAND_COL, "satellite_signal"])
@@ -340,11 +340,11 @@ def main() -> None:
     colors = {sat: cmap(i % 20)[:3] for i, sat in enumerate(sorted(data["satellite_signal"].unique()))}
 
     plot_groups = plot_data.groupby(
-        ["condition", "source_file", "session_id"],
+        ["condition", "source_file"],
         dropna=False, sort=True
     )
     plot_count = 0
-    for (condition, source_file, session_id), group in plot_groups:
+    for (condition, source_file), group in plot_groups:
         if group.empty:
             continue
         session_name = Path(source_file).stem

@@ -48,6 +48,8 @@ def main() -> None:
     for file_path in files:
         df = pd.read_csv(file_path)
         df["event_log"] = file_path.name
+        df["event_log_path"] = file_path.relative_to(ROOT_DIR).as_posix()
+        df["session_id"] = file_path.parent.name
         dataframes.append(df)
     ev = pd.concat(dataframes, ignore_index=True)
 

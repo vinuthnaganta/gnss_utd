@@ -8,7 +8,7 @@ Vinuthna Ganta, Rishindrasaireddy Vemireddy
 
 ## Current Status
 
-* **Phase:** Week 5 - Event Aligned Plots
+* **Phase:** Session-aware detector evaluation
 
 * **Last Updated:** 2026-11-20
 

@@ -12,6 +12,7 @@ SCRIPT_NAME = Path(__file__).name
 PARSED_ROOT = ROOT_DIR / "3_code" / "results"
 LABELS_ROOT = ROOT_DIR / "2_labels"
 OUTPUT_ROOT = ROOT_DIR / "3_code" / "results" / "analysis" / "event_aligned_plots"
+BASELINE_ROOT = ROOT_DIR / "3_code" / "results" / "Phase0" / "analysis"
 
 REQ_LAB_COLS = {"pass_id", "source_file", "closest_approach_utc", "start_utc", "end_utc"}
 REQ_PAR_COLS = {"utc_time", "constellation", "satellite_id", "frequency_band","cn0_db_hz", "elevation_degrees"}
@@ -52,10 +53,46 @@ def resolve_parser_file(source_file):
     return path
 
 def make_signal_key(df):
-    parts = [df[col].astype(str).str.strip() for col in ("constellation", "satellite_id", "frequency_band")]
-    return parts[0].str.cat(parts[1:], sep=" ")
+    parts = [
+        df["constellation"].astype(str).str.strip().str.upper(),
+        df["satellite_id"].astype(str).str.strip(),
+        df["frequency_band"].astype(str).str.strip().str.upper(),
+    ]
+    return parts[0].str.cat(parts[1:], sep="-")
 
-def make_pass_plot(label, window_s, output_dir, min_baseline_samples, only_hits=True):
+def load_baseline_thresholds(path):
+    if not path.is_file():
+        raise FileNotFoundError(f"Phase 0 baseline table not found: {path}")
+    baseline = pd.read_csv(path, encoding="utf-8-sig")
+    required = {"satellite_signal", "detection_floor_db"}
+    missing = required - set(baseline.columns)
+    if missing:
+        raise ValueError(f"{path} is missing columns: {sorted(missing)}")
+    baseline["detection_floor_db"] = pd.to_numeric(
+        baseline["detection_floor_db"], errors="coerce"
+    )
+    baseline = baseline.dropna(subset=["detection_floor_db"])
+    return (
+        baseline.assign(
+            satellite_signal=baseline["satellite_signal"]
+            .astype(str)
+            .str.strip()
+            .str.upper(),
+            hit_threshold_db=3.0 * baseline["detection_floor_db"],
+        )
+        .groupby("satellite_signal")["hit_threshold_db"]
+        .median()
+        .to_dict()
+    )
+
+def make_pass_plot(
+    label,
+    window_s,
+    output_dir,
+    min_baseline_samples,
+    baseline_thresholds,
+    only_hits=True,
+):
     pass_id = str(label["pass_id"])
     parser_path = resolve_parser_file(label["source_file"])
 
@@ -104,7 +141,7 @@ def make_pass_plot(label, window_s, output_dir, min_baseline_samples, only_hits=
 
         in_pass = group.loc[group["dt"].between(pass_start, pass_end), "cn0_db_hz"]
         drop_depth = 0.0 if in_pass.empty else max(0.0, float(baseline_median - in_pass.min()))
-        hit_threshold = 3.0 * max(baseline_noise, 0.15) if pd.notna(baseline_noise) else float("nan")
+        hit_threshold = baseline_thresholds.get(signal, float("nan"))
         is_hit = bool(pd.notna(hit_threshold) and drop_depth > hit_threshold)
 
         summaries.append({
@@ -116,6 +153,9 @@ def make_pass_plot(label, window_s, output_dir, min_baseline_samples, only_hits=
             "median_elevation_deg": float(group["elevation_degrees"].median()),
             "drop_depth_db": drop_depth,
             "hit_threshold_db": hit_threshold,
+            "threshold_source": (
+                "phase0_noise_3sigma" if pd.notna(hit_threshold) else "missing_phase0_noise"
+            ),
             "is_hit": is_hit
         })
     if not summaries:
@@ -141,8 +181,12 @@ def make_pass_plot(label, window_s, output_dir, min_baseline_samples, only_hits=
                 "plot_path": "",
                 "signals_plotted": 0,
                 "hit_signals": 0,
-                "baseline_rule": "pre-pass median; hit if pass drop > 3x pre-pass sample std",
-                "status": "no_hits",
+                "baseline_rule": "pre-pass median; hit if drop > 3x Phase 0 1-second noise std",
+                "status": (
+                    "no_baseline_threshold"
+                    if not any(pd.notna(item["hit_threshold_db"]) for item in summaries)
+                    else "no_hits"
+                ),
             }
 
     cmap = plt.get_cmap("turbo")
@@ -206,7 +250,7 @@ def make_pass_plot(label, window_s, output_dir, min_baseline_samples, only_hits=
         "plot_path": str(out_path.relative_to(ROOT_DIR)),
         "signals_plotted": len(summaries),
         "hit_signals": sum(item["is_hit"] for item in summaries),
-        "baseline_rule": "median C/N0 before logged pass start, within pre-pass window",
+        "baseline_rule": "pre-pass median; hit if drop > 3x Phase 0 1-second noise std",
         "status": "ok",
     }
 
@@ -222,8 +266,15 @@ def main():
     parser.add_argument("--include-invalid", action="store_true", help="Include passes marked invalid in labels.csv")
     parser.add_argument("--all-satellites", action="store_true", help="Plot all signals, not just hit signals (>3x noise)")
     parser.add_argument("--limit", type=int, default=0, help="Process only first N passes (0 = all)")
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=BASELINE_ROOT / "baseline_noise_per_session.csv",
+        help="Per-session Phase 0 noise statistics",
+    )
     args = parser.parse_args()
 
+    baseline_thresholds = load_baseline_thresholds(args.baseline)
     labels_path = LABELS_ROOT / args.version / "labels.csv"
     if not labels_path.is_file():
         raise FileNotFoundError(f"Labels file not found: {labels_path}")
@@ -244,6 +295,7 @@ def main():
                 window_s=args.window,
                 output_dir=output_dir,
                 min_baseline_samples=args.min_baseline_samples,
+                baseline_thresholds=baseline_thresholds,
                 only_hits=not args.all_satellites,
             )
             if qa is not None:

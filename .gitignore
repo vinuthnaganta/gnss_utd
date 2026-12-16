@@ -2,3 +2,5 @@
 *.MOV
 .venv/
 .idea/
+3_code/results/gnss_signals.csv
+results/gnss_signals.csv
