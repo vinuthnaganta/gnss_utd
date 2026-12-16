@@ -1,9 +1,12 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import sys
 
 import pandas as pd
 
+import parser
 from detector import (
     aggregate_window_features,
     calculate_satellite_drops,
@@ -14,6 +17,31 @@ from detector_pipeline import (
     build_presence_false_alarm_curve,
     remove_unrequested_csvs,
 )
+
+
+class ParserOutputTests(unittest.TestCase):
+    def test_parser_does_not_create_combined_gnss_signals_csv(self):
+        with tempfile.TemporaryDirectory() as input_dir, tempfile.TemporaryDirectory() as output_dir:
+            log_path = Path(input_dir) / "Phase1" / "session" / "pass" / "log.txt"
+            log_path.parent.mkdir(parents=True)
+            log_path.write_text(
+                "# Status,UnixTimeMillis,ConstellationType,CarrierFrequencyHz,"
+                "Svid,Cn0DbHz,AzimuthDegrees,ElevationDegrees\n"
+                "Status,1767225600000,1,1575420000,1,45,10,20\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(
+                sys,
+                "argv",
+                ["parser.py", "--input", input_dir, "--output", output_dir],
+            ):
+                parser.main()
+
+            self.assertFalse((Path(output_dir) / "gnss_signals.csv").exists())
+            self.assertTrue(
+                (Path(output_dir) / "Phase1" / "session" / "pass" / "log.csv").is_file()
+            )
 
 
 class SatelliteDropTests(unittest.TestCase):

@@ -262,7 +262,7 @@ def read_recording_paths() -> list[Path]:
         paths.extend((RESULTS_ROOT / f"Phase{phase}").rglob("*.csv"))
     return sorted(
         path for path in paths
-        if "analysis" not in path.parts and path.name != "gnss_signals.csv"
+        if "analysis" not in path.parts
     )
 
 

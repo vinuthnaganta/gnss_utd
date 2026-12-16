@@ -186,7 +186,7 @@ def main():
         raise FileNotFoundError(f"Input folder not found: {args.input}")
 
     args.output.mkdir(parents=True, exist_ok=True)
-    combined_rows = []
+    parsed_row_count = 0
 
     log_files = sorted(
         (path for path in args.input.rglob("*") if path.is_file() and path.suffix.lower() == ".txt"),
@@ -205,29 +205,10 @@ def main():
             writer = csv.DictWriter(csv_file, fieldnames=COLUMNS)
             writer.writeheader()
             writer.writerows(table)
-        combined_rows.extend(table)
-
-    if combined_rows:
-        combined_rows.sort(
-            key=lambda row: (
-                row["phase"],
-                row["folder_scenario"],
-                row["folder_detail"],
-                row["utc_time"],
-                row["constellation"],
-                row["satellite_id"] if row["satellite_id"] is not None else float("inf"),
-                row["frequency_band"] or "",
-            )
-        )
-        with (args.output / "gnss_signals.csv").open(
-            "w", encoding="utf-8", newline=""
-        ) as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=COLUMNS)
-            writer.writeheader()
-            writer.writerows(combined_rows)
+        parsed_row_count += len(table)
 
     print(f"Parsed {len(log_files)} text files.")
-    print(f"Saved {len(combined_rows)} rows across mirrored CSV folders.")
+    print(f"Saved {parsed_row_count} rows across mirrored CSV folders.")
 
 
 if __name__ == "__main__":
