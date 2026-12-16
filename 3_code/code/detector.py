@@ -1,472 +1,734 @@
-"""Evaluate a grouped-CV detector: valid pass overlaps are positive, Phase 0 is negative."""
-
 import argparse
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-
 ROOT_DIR = Path(__file__).resolve().parents[2]
-PARSED_ROOT = ROOT_DIR / "3_code" / "results"
-FEATURE_COLUMNS = [
-    "satellites_dropped_1db",
-    "largest_drop_db",
-    "sum_drop_db",
-    "satellites_missing",
-]
-REQUIRED_LOG_COLUMNS = {
-    "utc_time",
-    "constellation",
-    "satellite_id",
-    "frequency_band",
-    "cn0_db_hz",
-}
+BASELINE_THRESHOLDS_CSV = (
+    ROOT_DIR / "3_code" / "results" / "Phase0" / "analysis" / "baseline_noise_overall.csv"
+)
+WINDOW_SECONDS = 2
+BASELINE_LOOKBACK_SECONDS = 30
+MIN_BASELINE_WINDOWS = 8
+TIMESTAMP_COLUMN = "utc_time"
+SATELLITE_COLUMNS = ("constellation", "satellite_id")
+SIGNAL_COLUMNS = (*SATELLITE_COLUMNS, "frequency_band")
+TARGET_DISTANCE_MIN_M = 0.5
+TARGET_DISTANCE_MAX_M = 12.0
+WALKING_PHASES = {"Phase1", "Phase2", "Phase3", "Phase4", "Phase5"}
+DEFAULT_MIN_HIT_SATELLITES = 2
+DEFAULT_MIN_LARGEST_DROP_DB = 4.0
+DEFAULT_MIN_SUM_DROP_DB = 0.0
 
 
-def load_events(path: Path) -> pd.DataFrame:
-    events = pd.read_csv(path, encoding="utf-8-sig")
-    required = {"pass_id", "source_file", "start_utc", "end_utc", "d_m", "phase", "valid"}
-    missing = required - set(events.columns)
-    if missing:
-        raise ValueError(f"{path} is missing columns: {sorted(missing)}")
+def load_measurements(csv_path: Path) -> pd.DataFrame:
+    measurements = pd.read_csv(csv_path, encoding="utf-8-sig")
+    measurements.columns = measurements.columns.str.strip()
 
-    is_valid = events["valid"].astype(str).str.strip().str.lower().isin(
-        {"true", "1", "yes"}
-    )
-    events = events[is_valid].copy()
-    events["start_utc"] = pd.to_datetime(events["start_utc"], utc=True, errors="coerce")
-    events["end_utc"] = pd.to_datetime(events["end_utc"], utc=True, errors="coerce")
-    events["d_m"] = pd.to_numeric(events["d_m"], errors="coerce")
-    events = events.dropna(subset=["source_file", "start_utc", "end_utc", "d_m"])
-    return events
-
-
-def get_session_id(phase: str, folder_parts: tuple[str, ...], first_time: pd.Timestamp) -> str:
-    if phase == "Phase0":
-        if len(folder_parts) < 2:
-            raise ValueError(f"Cannot identify Phase 0 baseline session from {folder_parts}")
-        return f"Phase0/{folder_parts[1]}"
-    return f"{phase}/{first_time.strftime('%Y-%m-%d')}"
-
-
-def aggregate_satellites(values: pd.DataFrame, signal_to_satellite: dict) -> pd.DataFrame:
-    satellite_columns: dict[str, list[str]] = {}
-    for signal in values.columns:
-        satellite_columns.setdefault(signal_to_satellite[signal], []).append(signal)
-
-    return pd.DataFrame(
-        {
-            satellite: values[signals].max(axis=1)
-            for satellite, signals in satellite_columns.items()
-        },
-        index=values.index,
-    )
-
-
-def build_file_windows(
-    path: Path,
-    events: pd.DataFrame,
-    window_seconds: int,
-) -> pd.DataFrame:
-    relative_path = path.relative_to(PARSED_ROOT).as_posix()
-    log = pd.read_csv(path, usecols=lambda col: col in REQUIRED_LOG_COLUMNS)
-    missing = REQUIRED_LOG_COLUMNS - set(log.columns)
-    if missing:
-        raise ValueError(f"{path} is missing columns: {sorted(missing)}")
-
-    log["dt"] = pd.to_datetime(log["utc_time"], utc=True, errors="coerce")
-    log["cn0_db_hz"] = pd.to_numeric(log["cn0_db_hz"], errors="coerce")
-    log = log.dropna(
-        subset=["dt", "cn0_db_hz", "constellation", "satellite_id", "frequency_band"]
-    )
-    if log.empty:
-        raise ValueError(f"{path} has no usable GNSS observations")
-
-    log["satellite"] = (
-        log["constellation"].astype(str)
-        + "|"
-        + log["satellite_id"].astype(str)
-    )
-    log["signal"] = (
-        log["satellite"]
-        + "|"
-        + log["frequency_band"].astype(str)
-    )
-    window_frequency = f"{window_seconds}s"
-    log["window_start_utc"] = log["dt"].dt.floor(window_frequency)
-    signal_windows = (
-        log.groupby(["window_start_utc", "signal"])["cn0_db_hz"]
-        .median()
-        .unstack()
-    )
-    window_starts = pd.date_range(
-        signal_windows.index.min(),
-        signal_windows.index.max(),
-        freq=window_frequency,
-    )
-    signal_windows = signal_windows.reindex(window_starts)
-
-    signal_to_satellite = (
-        log[["signal", "satellite"]].drop_duplicates().set_index("signal")["satellite"].to_dict()
-    )
-    baseline = signal_windows.rolling(window=5, min_periods=2).median().shift(1)
-    drops = (baseline - signal_windows).clip(lower=0)
-    drop_by_satellite = aggregate_satellites(drops, signal_to_satellite)
-    baseline_by_satellite = aggregate_satellites(baseline, signal_to_satellite)
-    current_by_satellite = aggregate_satellites(
-        signal_windows.notna().astype(float), signal_to_satellite
-    )
-
-    first_window = window_starts[0]
-    warmed_up = window_starts >= first_window + pd.Timedelta(seconds=window_seconds * 5)
-    window_starts = window_starts[warmed_up]
-    drop_by_satellite = drop_by_satellite.loc[warmed_up]
-    baseline_by_satellite = baseline_by_satellite.loc[warmed_up]
-    current_by_satellite = current_by_satellite.loc[warmed_up]
-
-    phase = path.relative_to(PARSED_ROOT).parts[0]
-    folder_parts = path.relative_to(PARSED_ROOT).parts
-    session_id = get_session_id(phase, folder_parts, log["dt"].min())
-    file_events = events[events["source_file"].astype(str) == relative_path]
-    records = []
-    for row_index, window_start in enumerate(window_starts):
-        window_end = window_start + pd.Timedelta(seconds=window_seconds)
-        overlapping = file_events[
-            (file_events["start_utc"] < window_end)
-            & (file_events["end_utc"] > window_start)
-        ]
-
-        if phase != "Phase0" and overlapping.empty:
-            continue
-
-        satellite_drops = drop_by_satellite.iloc[row_index]
-        satellite_baseline = baseline_by_satellite.iloc[row_index]
-        satellite_current = current_by_satellite.iloc[row_index]
-        records.append(
-            {
-                "window_start_utc": window_start,
-                "source_file": relative_path,
-                "phase": phase,
-                "session_id": session_id,
-                "person_present": int(not overlapping.empty),
-                "pass_ids": ";".join(overlapping["pass_id"].astype(str)),
-                "d_m": overlapping["d_m"].iloc[0] if not overlapping.empty else np.nan,
-                "satellites_dropped_1db": int((satellite_drops >= 1.0).sum()),
-                "largest_drop_db": float(satellite_drops.max()) if satellite_drops.notna().any() else 0.0,
-                "sum_drop_db": float(satellite_drops.sum()),
-                "satellites_missing": int(
-                    (satellite_baseline.notna() & satellite_current.eq(0)).sum()
-                ),
-            }
-        )
-
-    return pd.DataFrame.from_records(records)
-
-
-def build_windows(events: pd.DataFrame, window_seconds: int) -> pd.DataFrame:
-    event_by_file = events.groupby("source_file", sort=False)
-    event_files = set(event_by_file.groups)
-    file_paths = sorted(
-        path
-        for path in PARSED_ROOT.glob("Phase[0-5]/**/*.csv")
-        if len(path.relative_to(PARSED_ROOT).parts) > 1
-        and path.relative_to(PARSED_ROOT).parts[1] != "analysis"
-    )
-    records = []
-    for path in file_paths:
-        relative_path = path.relative_to(PARSED_ROOT).as_posix()
-        phase = path.relative_to(PARSED_ROOT).parts[0]
-        if phase != "Phase0" and relative_path not in event_files:
-            continue
-        file_events = (
-            event_by_file.get_group(relative_path)
-            if relative_path in event_files
-            else events.iloc[0:0]
-        )
-        records.append(build_file_windows(path, file_events, window_seconds))
-
-    windows = pd.concat(records, ignore_index=True)
-    if windows.empty or windows["person_present"].nunique() != 2:
-        raise ValueError("Expected both Phase 0 windows and valid person-present windows")
-    return windows
-
-
-def fit_logistic_regression(features: np.ndarray, labels: np.ndarray) -> tuple:
-    means = features.mean(axis=0)
-    scales = features.std(axis=0)
-    scales[scales == 0] = 1.0
-    standardized = (features - means) / scales
-    design = np.column_stack([np.ones(len(standardized)), standardized])
-
-    class_counts = np.bincount(labels.astype(int), minlength=2)
-    if np.any(class_counts == 0):
-        raise ValueError("Every training fold must contain both classes")
-    weights = len(labels) / (2.0 * class_counts[labels.astype(int)])
-    coefficients = np.zeros(design.shape[1])
-    penalty = np.eye(design.shape[1])
-    penalty[0, 0] = 0.0
-
-    for _ in range(100):
-        probabilities = 1.0 / (1.0 + np.exp(-np.clip(design @ coefficients, -40, 40)))
-        gradient = design.T @ (weights * (probabilities - labels)) / len(labels)
-        gradient += penalty @ coefficients
-        curvature = weights * probabilities * (1.0 - probabilities)
-        hessian = (design.T * curvature) @ design / len(labels) + penalty
-        step = np.linalg.solve(hessian, gradient)
-        coefficients -= step
-        if np.linalg.norm(step) < 1e-8:
-            break
-    else:
-        raise RuntimeError("Logistic regression failed to converge")
-
-    return means, scales, coefficients
-
-
-def predict_probabilities(features: np.ndarray, model: tuple) -> np.ndarray:
-    means, scales, coefficients = model
-    design = np.column_stack([np.ones(len(features)), (features - means) / scales])
-    logits = np.clip(design @ coefficients, -40, 40)
-    return 1.0 / (1.0 + np.exp(-logits))
-
-
-def session_held_out_predictions(windows: pd.DataFrame) -> pd.DataFrame:
-    output = windows.copy()
-    output["probability"] = np.nan
-    sessions = sorted(output["session_id"].unique())
-    for session in sessions:
-        test = output["session_id"].eq(session)
-        train = ~test
-        model = fit_logistic_regression(
-            output.loc[train, FEATURE_COLUMNS].to_numpy(dtype=float),
-            output.loc[train, "person_present"].to_numpy(dtype=int),
-        )
-        output.loc[test, "probability"] = predict_probabilities(
-            output.loc[test, FEATURE_COLUMNS].to_numpy(dtype=float),
-            model,
-        )
-    return output
-
-
-def evaluate_threshold(
-    predictions: pd.DataFrame,
-    pass_scores: pd.DataFrame,
-    threshold: float,
-    window_seconds: int,
-) -> dict:
-    is_positive = predictions["probability"] >= threshold
-    person_windows = predictions["person_present"].eq(1)
-    window_detection = (
-        float(is_positive[person_windows].mean()) if person_windows.any() else np.nan
-    )
-
-    baseline = predictions[predictions["phase"].eq("Phase0")].copy()
-    baseline["alarm"] = is_positive.loc[baseline.index]
-    baseline = baseline.sort_values(["session_id", "window_start_utc"])
-    previous_alarm = baseline.groupby("session_id")["alarm"].shift(fill_value=False)
-    previous_start = baseline.groupby("session_id")["window_start_utc"].shift()
-    contiguous = (
-        baseline["window_start_utc"] - previous_start
-    ).dt.total_seconds().le(window_seconds)
-    starts = baseline["alarm"] & (~previous_alarm | ~contiguous)
-    false_alarms = int(starts.sum())
-    false_positive_windows = int(baseline["alarm"].sum())
-    baseline_hours = len(baseline) * window_seconds / 3600.0
-
-    pass_results = pass_scores.copy()
-    pass_results["detected"] = pass_results["max_probability"] >= threshold
-    evaluable_passes = pass_results[pass_results["evaluable"]]
-    pass_detection = (
-        float(evaluable_passes["detected"].mean())
-        if not evaluable_passes.empty
-        else np.nan
-    )
-    return {
-        "threshold": threshold,
-        "positive_window_detection_rate": window_detection,
-        "pass_detection_rate": pass_detection,
-        "detected_passes": int(evaluable_passes["detected"].sum()),
-        "evaluable_passes": len(evaluable_passes),
-        "false_positive_windows": false_positive_windows,
-        "false_positive_windows_per_hour": (
-            false_positive_windows / baseline_hours if baseline_hours else np.nan
-        ),
-        "false_alarm_episodes": false_alarms,
-        "false_alarm_episodes_per_hour": (
-            false_alarms / baseline_hours if baseline_hours else np.nan
-        ),
-        "phase0_time_in_alarm_pct": (
-            100.0 * false_positive_windows / len(baseline) if len(baseline) else np.nan
-        ),
-        "phase0_hours": baseline_hours,
-        "pass_results": pass_results,
+    required_columns = {
+        TIMESTAMP_COLUMN,
+        *SIGNAL_COLUMNS,
+        "cn0_db_hz",
     }
+    missing_columns = required_columns - set(measurements.columns)
+    if missing_columns:
+        raise ValueError(f"{csv_path} is missing columns: {sorted(missing_columns)}")
 
-
-def score_passes(
-    predictions: pd.DataFrame,
-    events: pd.DataFrame,
-    window_seconds: int,
-) -> pd.DataFrame:
-    window_starts = predictions["window_start_utc"]
-    window_ends = window_starts + pd.to_timedelta(window_seconds, unit="s")
-    results = []
-    for event in events.itertuples(index=False):
-        source_matches = predictions["source_file"].eq(event.source_file)
-        overlaps = (
-            source_matches
-            & (window_starts < pd.to_datetime(event.end_utc, utc=True))
-            & (window_ends > pd.to_datetime(event.start_utc, utc=True))
-        )
-        event_probabilities = predictions.loc[overlaps, "probability"]
-        results.append(
-            {
-                "pass_id": event.pass_id,
-                "d_m": event.d_m,
-                "max_probability": (
-                    float(event_probabilities.max())
-                    if not event_probabilities.empty
-                    else np.nan
-                ),
-                "evaluable": not event_probabilities.empty,
-            }
-        )
-    return pd.DataFrame(results)
-
-
-def evaluate_curve(
-    predictions: pd.DataFrame,
-    pass_scores: pd.DataFrame,
-    window_seconds: int,
-) -> pd.DataFrame:
-    probabilities = predictions["probability"].to_numpy()
-    thresholds = np.concatenate(
-        [[np.inf], np.unique(probabilities)[::-1], [-np.inf]]
+    measurements[TIMESTAMP_COLUMN] = pd.to_datetime(
+        measurements[TIMESTAMP_COLUMN], utc=True, errors="raise", format="mixed"
     )
-    rows = []
-    for threshold in thresholds:
-        result = evaluate_threshold(predictions, pass_scores, threshold, window_seconds)
-        rows.append({key: value for key, value in result.items() if key != "pass_results"})
-    return pd.DataFrame(rows)
+    measurements["cn0_db_hz"] = pd.to_numeric(
+        measurements["cn0_db_hz"], errors="raise"
+    )
+    if measurements[list(SIGNAL_COLUMNS)].isna().any().any():
+        raise ValueError(f"{csv_path} contains measurements without a satellite signal identity.")
+    if measurements["cn0_db_hz"].isna().any():
+        raise ValueError(f"{csv_path} contains measurements without a C/N0 value.")
+    measurements = measurements.sort_values(
+        TIMESTAMP_COLUMN, kind="stable"
+    ).reset_index(drop=True)
+    measurements["window_start"] = measurements[TIMESTAMP_COLUMN].dt.floor(
+        f"{WINDOW_SECONDS}s"
+    )
+    return measurements
+
+
+def group_measurements(measurements: pd.DataFrame):
+    return measurements.groupby(
+        ["window_start", *SIGNAL_COLUMNS], sort=True, dropna=False
+    )
+
+
+def _satellite_signal_key(measurements: pd.DataFrame) -> pd.Series:
+    parts = [
+        measurements[column].astype(str).str.strip().str.upper()
+        for column in SIGNAL_COLUMNS
+    ]
+    return parts[0].str.cat(parts[1:], sep="-")
+
+
+def _load_hit_thresholds(
+    baseline_thresholds: pd.DataFrame | None,
+) -> dict[str, float]:
+    if baseline_thresholds is None:
+        if not BASELINE_THRESHOLDS_CSV.is_file():
+            raise FileNotFoundError(
+                f"Phase 0 baseline thresholds not found: {BASELINE_THRESHOLDS_CSV}"
+            )
+        baseline_thresholds = pd.read_csv(
+            BASELINE_THRESHOLDS_CSV, encoding="utf-8-sig"
+        )
+
+    baseline_thresholds = baseline_thresholds.copy()
+    baseline_thresholds.columns = baseline_thresholds.columns.str.strip()
+    required_columns = {"satellite_signal"}
+    missing_columns = required_columns - set(baseline_thresholds.columns)
+    if missing_columns:
+        raise ValueError(
+            f"Baseline thresholds are missing columns: {sorted(missing_columns)}"
+        )
+
+    thresholds = baseline_thresholds.copy()
+    thresholds["satellite_signal"] = (
+        thresholds["satellite_signal"].astype(str).str.strip().str.upper()
+    )
+    if "detection_floor_db" in thresholds.columns:
+        noise_floor = pd.to_numeric(
+            thresholds["detection_floor_db"], errors="coerce"
+        )
+        thresholds["hit_threshold_3x_db"] = 3.0 * noise_floor
+    elif "hit_threshold_3x_db" in thresholds.columns:
+        thresholds["hit_threshold_3x_db"] = pd.to_numeric(
+            thresholds["hit_threshold_3x_db"], errors="coerce"
+        )
+    else:
+        raise ValueError(
+            "Baseline thresholds require detection_floor_db or hit_threshold_3x_db."
+        )
+    thresholds = thresholds.dropna(subset=["hit_threshold_3x_db"])
+    if thresholds.empty:
+        return {}
+
+    return (
+        thresholds.groupby("satellite_signal")["hit_threshold_3x_db"]
+        .median()
+        .to_dict()
+    )
+
+
+def calculate_satellite_drops(
+    measurements: pd.DataFrame,
+    baseline_thresholds: pd.DataFrame | None = None,
+    *,
+    event_intervals: pd.DataFrame | None = None,
+    baseline_lookback_seconds: int = BASELINE_LOOKBACK_SECONDS,
+    minimum_baseline_windows: int = MIN_BASELINE_WINDOWS,
+) -> pd.DataFrame:
+    """Calculate per-signal drops from clean local references and Phase 0 noise.
+
+    Event-window references are frozen at the clean pre-event median. Other
+    windows use only earlier windows outside every logged event interval.
+    """
+    if baseline_lookback_seconds < WINDOW_SECONDS:
+        raise ValueError(
+            f"baseline_lookback_seconds must be at least {WINDOW_SECONDS}."
+        )
+    if minimum_baseline_windows < 1:
+        raise ValueError("minimum_baseline_windows must be at least 1.")
+    if minimum_baseline_windows * WINDOW_SECONDS > baseline_lookback_seconds:
+        raise ValueError(
+            "minimum_baseline_windows cannot exceed the number of windows "
+            "in the baseline lookback."
+        )
+
+    required_columns = {TIMESTAMP_COLUMN, *SIGNAL_COLUMNS, "cn0_db_hz"}
+    missing_columns = required_columns - set(measurements.columns)
+    if missing_columns:
+        raise ValueError(
+            f"GNSS measurements are missing columns: {sorted(missing_columns)}"
+        )
+
+    data = measurements.copy()
+    data[TIMESTAMP_COLUMN] = pd.to_datetime(
+        data[TIMESTAMP_COLUMN], utc=True, errors="raise", format="mixed"
+    )
+    data["cn0_db_hz"] = pd.to_numeric(data["cn0_db_hz"], errors="raise")
+    if data[TIMESTAMP_COLUMN].isna().any():
+        raise ValueError("GNSS measurements contain invalid timestamps.")
+    if data[list(SIGNAL_COLUMNS)].isna().any().any():
+        raise ValueError("GNSS measurements contain rows without a satellite signal identity.")
+    if data["cn0_db_hz"].isna().any():
+        raise ValueError("GNSS measurements contain rows without a C/N0 value.")
+
+    data["window_start"] = data[TIMESTAMP_COLUMN].dt.floor(
+        f"{WINDOW_SECONDS}s"
+    )
+    data["satellite_signal"] = _satellite_signal_key(data)
+    file_column = ["source_file"] if "source_file" in data.columns else []
+    window_group_columns = [
+        "window_start",
+        *SIGNAL_COLUMNS,
+        "satellite_signal",
+        *file_column,
+    ]
+    aggregations = {
+        "median_cn0_db_hz": ("cn0_db_hz", "median"),
+        "min_cn0_db_hz": ("cn0_db_hz", "min"),
+    }
+    for column in ("azimuth_degrees", "elevation_degrees"):
+        if column in data.columns:
+            data[column] = pd.to_numeric(data[column], errors="coerce")
+            aggregations[column] = (column, "median")
+    signal_windows = (
+        data.groupby(window_group_columns, sort=True, dropna=False)
+        .agg(**aggregations)
+        .reset_index()
+    )
+    if signal_windows.empty:
+        raise ValueError("No satellite signal windows found in GNSS measurements.")
+
+    events = pd.DataFrame(columns=["start_utc", "end_utc", "pass_id", "source_file"])
+    if event_intervals is not None and not event_intervals.empty:
+        events = event_intervals.copy()
+        if not {"start_utc", "end_utc"}.issubset(events.columns):
+            raise ValueError("Event intervals require start_utc and end_utc columns.")
+        events["start_utc"] = pd.to_datetime(
+            events["start_utc"], utc=True, errors="raise", format="mixed"
+        )
+        events["end_utc"] = pd.to_datetime(
+            events["end_utc"], utc=True, errors="raise", format="mixed"
+        )
+        if events[["start_utc", "end_utc"]].isna().any().any():
+            raise ValueError("Event intervals contain missing timestamps.")
+        if (events["end_utc"] <= events["start_utc"]).any():
+            raise ValueError("Event intervals must have positive duration.")
+
+    thresholds = _load_hit_thresholds(baseline_thresholds)
+    signal_group_columns = [*file_column, "satellite_signal"]
+    lookback = pd.Timedelta(seconds=baseline_lookback_seconds)
+    window_duration = pd.Timedelta(seconds=WINDOW_SECONDS)
+    drop_records = []
+
+    for group_key, signal_group in signal_windows.groupby(
+        signal_group_columns, sort=False, dropna=False
+    ):
+        if file_column:
+            source_file = group_key[0]
+            signal_key = group_key[1]
+            signal_events = events.loc[
+                events.get("source_file", pd.Series(index=events.index, dtype="object"))
+                .astype(str)
+                .eq(str(source_file))
+            ] if "source_file" in events.columns else events
+        else:
+            source_file = None
+            signal_key = (
+                group_key[-1] if isinstance(group_key, tuple) else group_key
+            )
+            signal_events = events
+
+        event_rows = list(signal_events.itertuples(index=False))
+        signal_group = signal_group.sort_values("window_start", kind="stable")
+        window_rows = list(signal_group.to_dict("records"))
+        window_starts = pd.DatetimeIndex(signal_group["window_start"])
+        median_values = signal_group["median_cn0_db_hz"].to_numpy(dtype="float64")
+        overlaps = []
+        for start in window_starts:
+            overlapping = [
+                event for event in event_rows
+                if start < event.end_utc and start + window_duration > event.start_utc
+            ]
+            overlaps.append(overlapping)
+
+        clean_mask = np.array([not overlapping for overlapping in overlaps])
+        clean_history = pd.Series(
+            np.where(clean_mask, median_values, np.nan),
+            index=window_starts,
+        )
+        rolling_baselines = clean_history.rolling(
+            f"{baseline_lookback_seconds}s",
+            closed="left",
+            min_periods=minimum_baseline_windows,
+        ).median().to_numpy(dtype="float64")
+        event_baselines: dict[pd.Timestamp, float] = {}
+        for event in event_rows:
+            event_start = pd.Timestamp(event.start_utc)
+            eligible = (
+                (window_starts >= event_start - lookback)
+                & ((window_starts + window_duration) <= event_start)
+                & clean_mask
+            )
+            clean_values = median_values[eligible]
+            event_baselines[event_start] = (
+                float(np.median(clean_values))
+                if len(clean_values) >= minimum_baseline_windows
+                else float("nan")
+            )
+
+        for index, row in enumerate(window_rows):
+            current_events = overlaps[index]
+            active_event = current_events[0] if current_events else None
+            baseline = (
+                event_baselines[pd.Timestamp(active_event.start_utc)]
+                if active_event is not None
+                else rolling_baselines[index]
+            )
+            threshold = thresholds.get(str(signal_key), float("nan"))
+            drop_depth = (
+                max(0.0, baseline - float(row["min_cn0_db_hz"]))
+                if pd.notna(baseline)
+                else float("nan")
+            )
+            is_hit = (
+                drop_depth > threshold
+                if pd.notna(drop_depth) and pd.notna(threshold)
+                else pd.NA
+            )
+            result = {
+                **row,
+                "baseline_cn0_db_hz": baseline,
+                "noise_floor_db": threshold / 3.0 if pd.notna(threshold) else float("nan"),
+                "hit_threshold_3x_db": threshold,
+                "drop_depth_db": drop_depth,
+                "is_hit": is_hit,
+                "pass_id": getattr(active_event, "pass_id", pd.NA),
+            }
+            if file_column:
+                result["source_file"] = source_file
+            for column in ("session_id", "phase"):
+                if column in data.columns:
+                    result[column] = data[column].iloc[0]
+            drop_records.append(result)
+
+    drops = pd.DataFrame(drop_records)
+    if "is_hit" in drops.columns:
+        drops["is_hit"] = drops["is_hit"].astype("boolean")
+    return drops.reset_index(drop=True)
+
+
+def aggregate_window_features(satellite_drops: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate satellite-window drop depths and hit flags into three features."""
+    window_column = "window_start"
+    drop_column = "drop_depth_db"
+    hit_column = "is_hit"
+    required_columns = {
+        window_column,
+        *SATELLITE_COLUMNS,
+        drop_column,
+        hit_column,
+    }
+    missing_columns = required_columns - set(satellite_drops.columns)
+    if missing_columns:
+        raise ValueError(f"Satellite drop data is missing columns: {sorted(missing_columns)}")
+    if satellite_drops[window_column].isna().any():
+        raise ValueError("Satellite drop data contains rows without a 2-second window.")
+    if satellite_drops[list(SATELLITE_COLUMNS)].isna().any().any():
+        raise ValueError("Satellite drop data contains rows without a satellite identity.")
+
+    source_columns = ["source_file"] if "source_file" in satellite_drops.columns else []
+    drops = satellite_drops.copy()
+    drops["positive_drop_db"] = pd.to_numeric(
+        drops[drop_column], errors="raise"
+    ).clip(lower=0)
+    normalized_hits = drops[hit_column].astype("string").str.strip().str.lower()
+    accepted_hits = {"true", "false", "1", "0", "1.0", "0.0", "yes", "no"}
+    invalid_hits = drops[hit_column].notna() & ~normalized_hits.isin(accepted_hits)
+    if invalid_hits.any():
+        invalid_values = drops.loc[invalid_hits, hit_column].unique().tolist()
+        raise ValueError(f"Unrecognized hit values: {invalid_values}")
+    drops["hit"] = normalized_hits.map(
+        {
+            "true": True,
+            "1": True,
+            "1.0": True,
+            "yes": True,
+            "false": False,
+            "0": False,
+            "0.0": False,
+            "no": False,
+        }
+    ).astype("boolean")
+
+    satellite_windows = (
+        drops.groupby(
+            [*source_columns, window_column, *SATELLITE_COLUMNS],
+            sort=True,
+            dropna=False,
+        )
+        .agg(
+            hit=("hit", "max"),
+            evaluated=("hit", "count"),
+            positive_drop_db=("positive_drop_db", "max"),
+        )
+        .reset_index()
+    )
+    satellite_windows.loc[satellite_windows["evaluated"].eq(0), "hit"] = pd.NA
+
+    features = (
+        satellite_windows.groupby(
+            [*source_columns, window_column], sort=True, dropna=False
+        )
+        .agg(
+            hit_satellite_count=("hit", lambda values: values.sum(min_count=1)),
+            evaluable_satellite_count=("evaluated", lambda values: int(values.gt(0).sum())),
+            max_cn0_drop_db=("positive_drop_db", "max"),
+            sum_positive_drop_db=(
+                "positive_drop_db",
+                lambda values: values.sum(min_count=1),
+            ),
+        )
+        .reset_index()
+    )
+    features["hit_satellite_count"] = features["hit_satellite_count"].astype("Int64")
+    features["data_sufficient"] = features["evaluable_satellite_count"].gt(0)
+    return features
+
+
+def predict_presence(
+    window_features: pd.DataFrame,
+    min_hit_satellites: int = DEFAULT_MIN_HIT_SATELLITES,
+    min_largest_drop_db: float = DEFAULT_MIN_LARGEST_DROP_DB,
+    min_sum_positive_drop_db: float = DEFAULT_MIN_SUM_DROP_DB,
+) -> pd.DataFrame:
+    """Apply the configurable three-feature presence rule."""
+    if isinstance(min_hit_satellites, bool) or not isinstance(
+        min_hit_satellites, int
+    ) or min_hit_satellites < 0:
+        raise ValueError("min_hit_satellites must be a non-negative integer.")
+    if (
+        not isinstance(min_largest_drop_db, (int, float))
+        or isinstance(min_largest_drop_db, bool)
+        or not pd.notna(min_largest_drop_db)
+        or not float("-inf") < min_largest_drop_db < float("inf")
+        or min_largest_drop_db < 0
+    ):
+        raise ValueError("min_largest_drop_db must be a finite non-negative number.")
+
+    if (
+        not isinstance(min_sum_positive_drop_db, (int, float))
+        or isinstance(min_sum_positive_drop_db, bool)
+        or not pd.notna(min_sum_positive_drop_db)
+        or not float("-inf") < min_sum_positive_drop_db < float("inf")
+        or min_sum_positive_drop_db < 0
+    ):
+        raise ValueError(
+            "min_sum_positive_drop_db must be a finite non-negative number."
+        )
+
+    required_columns = {
+        "hit_satellite_count",
+        "max_cn0_drop_db",
+        "sum_positive_drop_db",
+    }
+    missing_columns = required_columns - set(window_features.columns)
+    if missing_columns:
+        raise ValueError(f"Window features are missing columns: {sorted(missing_columns)}")
+
+    detector_features = window_features.copy()
+    for column in required_columns:
+        detector_features[column] = pd.to_numeric(
+            detector_features[column], errors="raise"
+        )
+    if "data_sufficient" in detector_features.columns:
+        sufficient_values = (
+            detector_features["data_sufficient"]
+            .astype("string")
+            .str.strip()
+            .str.lower()
+        )
+        sufficient = sufficient_values.isin({"true", "1", "yes"})
+    else:
+        sufficient = detector_features[list(required_columns)].notna().all(axis=1)
+    sufficient &= detector_features[list(required_columns)].notna().all(axis=1)
+    predictions = pd.Series(pd.NA, index=detector_features.index, dtype="Int64")
+    predictions.loc[sufficient] = (
+        detector_features.loc[sufficient, "hit_satellite_count"]
+        .ge(min_hit_satellites)
+        & detector_features.loc[sufficient, "max_cn0_drop_db"]
+        .ge(min_largest_drop_db)
+        & detector_features.loc[sufficient, "sum_positive_drop_db"]
+        .ge(min_sum_positive_drop_db)
+    ).astype("int64")
+    detector_features["prediction"] = predictions
+    return detector_features
+
+
+def label_window_features(
+    window_features: pd.DataFrame,
+    event_labels: pd.DataFrame,
+    source_file: str,
+    phase: str,
+    *,
+    target_distance_m: float = TARGET_DISTANCE_MAX_M,
+    recording_start: pd.Timestamp | None = None,
+    recording_end: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Label pass windows and recorded clean windows for one parsed file."""
+    if "window_start" not in window_features.columns:
+        raise ValueError("Window features are missing the 'window_start' column.")
+    if "label" in window_features.columns:
+        raise ValueError("Window features already contain a 'label' column.")
+    if window_features["window_start"].isna().any():
+        raise ValueError("Window features contain rows without a window start.")
+
+    windows = window_features.copy()
+    windows["window_start"] = pd.to_datetime(
+        windows["window_start"], utc=True, errors="raise", format="mixed"
+    )
+    if (windows["window_start"] != windows["window_start"].dt.floor(
+        f"{WINDOW_SECONDS}s"
+    )).any():
+        raise ValueError("Window starts must be aligned to 2-second boundaries.")
+
+    if (
+        not isinstance(target_distance_m, (int, float))
+        or isinstance(target_distance_m, bool)
+        or not pd.notna(target_distance_m)
+        or not float("-inf") < target_distance_m < float("inf")
+        or target_distance_m < 0
+    ):
+        raise ValueError("target_distance_m must be a non-negative number.")
+
+    if phase == "Phase0":
+        windows["label"] = pd.Series(0, index=windows.index, dtype="Int64")
+        windows["label_known"] = True
+        windows["label_reason"] = "phase0_clean_baseline"
+        windows["event_pass_ids"] = ""
+        windows["event_d_m"] = pd.NA
+        windows["event_side"] = ""
+        windows["event_posture"] = ""
+        windows["event_notes"] = ""
+        windows["event_flags"] = ""
+        windows["evaluation_eligible"] = True
+        return windows
+    if phase not in WALKING_PHASES:
+        raise ValueError(f"Unsupported phase for detector labels: {phase}")
+
+    required_event_columns = {
+        "source_file",
+        "phase",
+        "start_utc",
+        "end_utc",
+        "d_m",
+    }
+    missing_columns = required_event_columns - set(event_labels.columns)
+    if missing_columns:
+        raise ValueError(f"Event labels are missing columns: {sorted(missing_columns)}")
+
+    events = event_labels.loc[
+        event_labels["source_file"].astype(str) == source_file
+    ].copy()
+    if not events.empty and not events["phase"].astype(str).eq(phase).all():
+        raise ValueError(f"Event phase does not match {phase} for {source_file}.")
+
+    if "valid" not in events.columns:
+        events["valid"] = False
+    if "flags" not in events.columns:
+        events["flags"] = ""
+    for column in ("side", "posture", "notes", "pass_id"):
+        if column not in events.columns:
+            events[column] = ""
+    events["start_utc"] = pd.to_datetime(
+        events["start_utc"], utc=True, errors="coerce", format="mixed"
+    )
+    events["end_utc"] = pd.to_datetime(
+        events["end_utc"], utc=True, errors="coerce", format="mixed"
+    )
+    events["d_m"] = pd.to_numeric(events["d_m"], errors="coerce")
+    valid_values = events["valid"].astype("string").str.strip().str.lower()
+    events["event_valid"] = valid_values.isin({"true", "1", "yes"})
+    events["event_interval_valid"] = (
+        events["start_utc"].notna()
+        & events["end_utc"].notna()
+        & events["end_utc"].gt(events["start_utc"])
+    )
+    events = events.sort_values("start_utc", kind="stable", na_position="last")
+
+    if recording_start is None and "log_start_utc" in events.columns:
+        bounds = pd.to_datetime(
+            events["log_start_utc"], utc=True, errors="coerce", format="mixed"
+        ).dropna()
+        recording_start = bounds.min() if not bounds.empty else None
+    if recording_end is None and "log_end_utc" in events.columns:
+        bounds = pd.to_datetime(
+            events["log_end_utc"], utc=True, errors="coerce", format="mixed"
+        ).dropna()
+        recording_end = bounds.max() if not bounds.empty else None
+    if recording_start is not None:
+        recording_start = pd.to_datetime(recording_start, utc=True)
+    if recording_end is not None:
+        recording_end = pd.to_datetime(recording_end, utc=True)
+
+    starts = windows["window_start"]
+    ends = starts + pd.Timedelta(seconds=WINDOW_SECONDS)
+    within_recording = pd.Series(True, index=windows.index)
+    if recording_start is not None:
+        within_recording &= starts.ge(recording_start)
+    if recording_end is not None:
+        within_recording &= ends.le(recording_end)
+
+    labels = pd.Series(pd.NA, index=windows.index, dtype="Int64")
+    reasons = pd.Series("event_information_insufficient", index=windows.index, dtype="string")
+    pass_ids = pd.Series("", index=windows.index, dtype="string")
+    event_distances = pd.Series(pd.NA, index=windows.index, dtype="Float64")
+    event_sides = pd.Series("", index=windows.index, dtype="string")
+    event_postures = pd.Series("", index=windows.index, dtype="string")
+    event_notes = pd.Series("", index=windows.index, dtype="string")
+    event_flags = pd.Series("", index=windows.index, dtype="string")
+    evaluation_eligible = pd.Series(False, index=windows.index, dtype=bool)
+    assigned_event = pd.Series(False, index=windows.index, dtype=bool)
+
+    if events.empty:
+        reasons.loc[within_recording] = "event_record_missing"
+    elif events["event_interval_valid"].any():
+        reasons.loc[within_recording] = "clean_recorded_interval"
+        labels.loc[within_recording] = 0
+        evaluation_eligible.loc[within_recording] = True
+
+    for event in events.loc[events["event_interval_valid"]].itertuples(index=False):
+        overlaps_event = starts.lt(event.end_utc) & ends.gt(event.start_utc)
+        overlaps_event &= within_recording
+        if not overlaps_event.any():
+            continue
+        assigned_event |= overlaps_event
+        current_flags = "" if pd.isna(event.flags) else str(event.flags)
+        flags_lower = current_flags.lower()
+        is_eligible = bool(event.event_valid) and not any(
+            marker in flags_lower for marker in ("disturbed", "failed")
+        )
+        if pd.notna(event.d_m):
+            event_label = int(float(event.d_m) <= target_distance_m)
+            labels.loc[overlaps_event] = event_label
+            reasons.loc[overlaps_event] = (
+                "person_within_target_distance"
+                if event_label
+                else "person_outside_target_distance"
+            )
+        else:
+            labels.loc[overlaps_event] = pd.NA
+            reasons.loc[overlaps_event] = "event_distance_missing"
+        pass_ids.loc[overlaps_event] = (
+            "" if pd.isna(event.pass_id) else str(event.pass_id)
+        )
+        if pd.notna(event.d_m):
+            event_distances.loc[overlaps_event] = float(event.d_m)
+        event_sides.loc[overlaps_event] = (
+            "" if pd.isna(event.side) else str(event.side)
+        )
+        event_postures.loc[overlaps_event] = (
+            "" if pd.isna(event.posture) else str(event.posture)
+        )
+        event_notes.loc[overlaps_event] = (
+            "" if pd.isna(event.notes) else str(event.notes)
+        )
+        event_flags.loc[overlaps_event] = current_flags
+        evaluation_eligible.loc[overlaps_event] = (
+            is_eligible and pd.notna(event.d_m)
+        )
+
+    if events["event_interval_valid"].any():
+        invalid_intervals = events.loc[~events["event_interval_valid"]]
+        if not invalid_intervals.empty:
+            uncertain_windows = within_recording & ~assigned_event
+            labels.loc[uncertain_windows] = pd.NA
+            reasons.loc[uncertain_windows] = "recording_contains_event_without_valid_interval"
+
+    windows = windows.loc[within_recording].copy()
+    windows["label"] = labels.loc[within_recording]
+    windows["label_known"] = windows["label"].notna()
+    windows["label_reason"] = reasons.loc[within_recording]
+    windows["event_pass_ids"] = pass_ids.loc[within_recording]
+    windows["event_d_m"] = event_distances.loc[within_recording]
+    windows["event_side"] = event_sides.loc[within_recording]
+    windows["event_posture"] = event_postures.loc[within_recording]
+    windows["event_notes"] = event_notes.loc[within_recording]
+    windows["event_flags"] = event_flags.loc[within_recording]
+    windows["evaluation_eligible"] = evaluation_eligible.loc[within_recording]
+    return windows.reset_index(drop=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description=(
-            "Build 2-second GNSS features and evaluate a binary detector with "
-            "whole-session holdout."
-        )
-    )
-    parser.add_argument("--window-seconds", type=int, default=2)
-    parser.add_argument("--version", default="v1")
-    parser.add_argument(
-        "--far-targets",
-        default="0,1,5,10,25,50,100,200,500,1000,1800",
-        help="False-positive 2-second windows/hour operating points for the report",
+        description="Calculate GNSS drops and detect nearby person presence."
     )
     parser.add_argument(
-        "--distance-report-far",
+        "measurements_csv", type=Path, help="Parsed GNSS measurements CSV"
+    )
+    parser.add_argument(
+        "--min-hit-satellites",
+        type=int,
+        default=DEFAULT_MIN_HIT_SATELLITES,
+        help=f"Minimum hit satellites (default: {DEFAULT_MIN_HIT_SATELLITES})",
+    )
+    parser.add_argument(
+        "--min-largest-drop-db",
         type=float,
-        default=100.0,
-        help="False-positive windows/hour target for per-distance pass detection",
+        default=DEFAULT_MIN_LARGEST_DROP_DB,
+        help=f"Minimum largest C/N0 drop in dB (default: {DEFAULT_MIN_LARGEST_DROP_DB:g})",
+    )
+    parser.add_argument(
+        "--min-sum-positive-drop-db",
+        type=float,
+        default=DEFAULT_MIN_SUM_DROP_DB,
+        help=(
+            "Minimum sum of positive satellite drops in dB "
+            f"(default: {DEFAULT_MIN_SUM_DROP_DB:g})"
+        ),
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Optional path for the prediction CSV (otherwise print to stdout)",
+    )
+    parser.add_argument(
+        "--baseline-thresholds",
+        type=Path,
+        default=BASELINE_THRESHOLDS_CSV,
+        help="Phase 0 baseline noise table",
+    )
+    parser.add_argument(
+        "--baseline-lookback-seconds",
+        type=int,
+        default=BASELINE_LOOKBACK_SECONDS,
+        help=f"Trailing baseline interval (default: {BASELINE_LOOKBACK_SECONDS})",
+    )
+    parser.add_argument(
+        "--minimum-baseline-windows",
+        type=int,
+        default=MIN_BASELINE_WINDOWS,
+        help=f"Minimum prior windows for a signal baseline (default: {MIN_BASELINE_WINDOWS})",
     )
     args = parser.parse_args()
-    if args.window_seconds <= 0:
-        raise ValueError("--window-seconds must be positive")
 
-    labels_path = ROOT_DIR / "2_labels" / args.version / "labels.csv"
-    events = load_events(labels_path)
-    windows = build_windows(events, args.window_seconds)
-    predictions = session_held_out_predictions(windows)
-    pass_scores = score_passes(predictions, events, args.window_seconds)
-    curve = evaluate_curve(predictions, pass_scores, args.window_seconds)
-    targets = [float(value) for value in args.far_targets.split(",") if value.strip()]
-
-    operating_rows = []
-    for target in targets:
-        candidates = curve[curve["false_positive_windows_per_hour"] <= target]
-        if candidates.empty:
-            continue
-        best = candidates.sort_values(
-            ["pass_detection_rate", "false_positive_windows_per_hour"],
-            ascending=[False, True],
-        ).iloc[0]
-        operating_rows.append(
-            {
-                "target_false_positive_windows_per_hour": target,
-                "threshold": best["threshold"],
-                "observed_false_positive_windows_per_hour": best[
-                    "false_positive_windows_per_hour"
-                ],
-                "observed_false_alarm_episodes_per_hour": best[
-                    "false_alarm_episodes_per_hour"
-                ],
-                "phase0_time_in_alarm_pct": best["phase0_time_in_alarm_pct"],
-                "pass_detection_rate": best["pass_detection_rate"],
-                "detected_passes": int(best["detected_passes"]),
-                "evaluable_passes": int(best["evaluable_passes"]),
-                "positive_window_detection_rate": best["positive_window_detection_rate"],
-            }
+    measurements = load_measurements(args.measurements_csv)
+    if not args.baseline_thresholds.is_file():
+        raise FileNotFoundError(
+            f"Phase 0 baseline thresholds not found: {args.baseline_thresholds}"
         )
-
-    operating_points = pd.DataFrame(operating_rows)
-    if operating_points.empty:
-        raise ValueError("No operating points could be computed")
-
-    report_row = operating_points.iloc[
-        (
-            operating_points["target_false_positive_windows_per_hour"]
-            - args.distance_report_far
-        ).abs().argmin()
-    ]
-    report_threshold = float(report_row["threshold"])
-    report_result = evaluate_threshold(
-        predictions, pass_scores, report_threshold, args.window_seconds
+    baseline_thresholds = pd.read_csv(
+        args.baseline_thresholds, encoding="utf-8-sig"
     )
-    distance_results = (
-        report_result["pass_results"]
-        .query("evaluable")
-        .groupby("d_m", as_index=False)
-        .agg(
-            detected_passes=("detected", "sum"),
-            evaluable_passes=("detected", "count"),
-            detection_rate=("detected", "mean"),
-        )
+    baseline_thresholds.columns = baseline_thresholds.columns.str.strip()
+    satellite_drops = calculate_satellite_drops(
+        measurements,
+        baseline_thresholds,
+        baseline_lookback_seconds=args.baseline_lookback_seconds,
+        minimum_baseline_windows=args.minimum_baseline_windows,
     )
-
-    output_root = ROOT_DIR / "3_code" / "results" / "analysis" / "detector" / args.version
-    output_root.mkdir(parents=True, exist_ok=True)
-    predictions.to_csv(output_root / "detector_windows_oof.csv", index=False)
-    curve.to_csv(output_root / "detector_far_curve.csv", index=False)
-    operating_points.to_csv(output_root / "detector_operating_points.csv", index=False)
-    distance_results.to_csv(output_root / "detector_by_distance.csv", index=False)
-    report_result["pass_results"].to_csv(
-        output_root / "detector_pass_predictions.csv",
-        index=False,
+    features = aggregate_window_features(satellite_drops)
+    predictions = predict_presence(
+        features,
+        min_hit_satellites=args.min_hit_satellites,
+        min_largest_drop_db=args.min_largest_drop_db,
+        min_sum_positive_drop_db=args.min_sum_positive_drop_db,
     )
-
-    print(
-        f"{len(windows)} evaluable windows; "
-        f"{int(windows['person_present'].sum())} person-present; "
-        f"{len(events)} passes across {windows['session_id'].nunique()} held-out sessions"
-    )
-    print(f"Features: {', '.join(FEATURE_COLUMNS)}")
-    print(f"Phase 0 exposure: {report_result['phase0_hours']:.3f} hours")
-    print("\nBest observed pass detection at or below each false-positive-window rate:")
-    print(operating_points.to_string(index=False))
-    print(
-        "\nPass detection at the operating point nearest "
-        f"{args.distance_report_far:g} false-positive windows/hour:"
-    )
-    print(
-        f"Selected threshold {report_threshold:.6g}; "
-        f"{report_result['false_positive_windows_per_hour']:.1f} false-positive "
-        f"windows/hour, {report_result['false_alarm_episodes_per_hour']:.2f} "
-        f"merged alarm episodes/hour, "
-        f"{report_result['phase0_time_in_alarm_pct']:.1f}% of baseline windows alarming"
-    )
-    print(distance_results.to_string(index=False))
-    print(f"\nResults saved under {output_root.relative_to(ROOT_DIR)}")
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        predictions.to_csv(args.output, index=False)
+        print(f"Saved predictions for {len(predictions)} windows to {args.output}")
+    else:
+        print(predictions.to_string(index=False))
 
 
 if __name__ == "__main__":

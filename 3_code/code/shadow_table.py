@@ -11,7 +11,6 @@ LABELS_ROOT = ROOT_DIR / "2_labels"
 BASELINE_CSV = PARSED_ROOT / "Phase0" / "analysis" / "baseline_noise_overall.csv"
 OUTPUT_ROOT = ROOT_DIR / "3_code" / "results" / "analysis" / "shadow_tables"
 
-MIN_HIT_DB = 1.5
 PAD_S = 1.0
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -118,12 +117,9 @@ def calculate_signal_record(ev: pd.Series,signal: str,grp: pd.DataFrame,noise_ma
         drop_depth = max(0.0, pre_median - pass_min)
 
     detection_floor = floor_map.get(signal, np.nan)
-    threshold, source = noise_map.get(signal, np.nan), "phase0_signal"
-
-    if pd.isna(threshold):
-        source = "pre_pass_std_x3"
-        threshold = 3.0 * float(baseline.std(ddof=1)) if len(baseline) >= 2 else np.nan
-    used = max(MIN_HIT_DB, threshold) if pd.notna(threshold) else np.nan
+    threshold = noise_map.get(signal, np.nan)
+    source = "phase0_signal" if pd.notna(threshold) else "missing_phase0_noise"
+    used = threshold
     is_hit = bool(drop_depth > used) if (pd.notna(drop_depth) and pd.notna(used)) else pd.NA
 
     return {

@@ -1,10 +1,12 @@
 import csv
+import argparse
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-INPUT_ROOT = Path("gnss_files")
-OUTPUT_ROOT = Path("results")
+ROOT_DIR = Path(__file__).resolve().parents[2]
+INPUT_ROOT = ROOT_DIR / "gnss_files"
+OUTPUT_ROOT = ROOT_DIR / "3_code" / "results"
 
 CONSTELLATIONS = {
     0: "UNKNOWN",
@@ -63,7 +65,7 @@ def band_name(constellation, frequency_hz):
     return BANDS.get((constellation, round(mhz)), f"{mhz:.2f} MHz")
 
 
-def parse_text_file(path):
+def parse_text_file(path, input_root=INPUT_ROOT):
     fix_columns = None
     status_columns = None
     last_fix_ms = None
@@ -109,7 +111,7 @@ def parse_text_file(path):
     if not records:
         return []
 
-    relative_path = path.relative_to(INPUT_ROOT)
+    relative_path = path.relative_to(input_root)
     folder_parts = relative_path.parts[:-1]
     table = []
 
@@ -175,24 +177,29 @@ COLUMNS = [
 
 
 def main():
-    if not INPUT_ROOT.exists():
-        raise FileNotFoundError(f"Input folder not found: {INPUT_ROOT}")
+    parser = argparse.ArgumentParser(description="Parse raw Android GNSS log files.")
+    parser.add_argument("--input", type=Path, default=INPUT_ROOT, help="GNSS text-log root")
+    parser.add_argument("--output", type=Path, default=OUTPUT_ROOT, help="Parsed CSV output root")
+    args = parser.parse_args()
 
-    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    if not args.input.is_dir():
+        raise FileNotFoundError(f"Input folder not found: {args.input}")
+
+    args.output.mkdir(parents=True, exist_ok=True)
     combined_rows = []
 
     log_files = sorted(
-        (path for path in INPUT_ROOT.rglob("*") if path.is_file() and path.suffix.lower() == ".txt"),
+        (path for path in args.input.rglob("*") if path.is_file() and path.suffix.lower() == ".txt"),
         key=lambda path: path.as_posix(),
     )
 
     for log_path in log_files:
-        table = parse_text_file(log_path)
+        table = parse_text_file(log_path, args.input)
         if not table:
             continue
 
-        relative_path = log_path.relative_to(INPUT_ROOT)
-        output_path = OUTPUT_ROOT / relative_path.with_suffix(".csv")
+        relative_path = log_path.relative_to(args.input)
+        output_path = args.output / relative_path.with_suffix(".csv")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with output_path.open("w", encoding="utf-8", newline="") as csv_file:
             writer = csv.DictWriter(csv_file, fieldnames=COLUMNS)
@@ -212,7 +219,7 @@ def main():
                 row["frequency_band"] or "",
             )
         )
-        with (OUTPUT_ROOT / "gnss_signals.csv").open(
+        with (args.output / "gnss_signals.csv").open(
             "w", encoding="utf-8", newline=""
         ) as csv_file:
             writer = csv.DictWriter(csv_file, fieldnames=COLUMNS)

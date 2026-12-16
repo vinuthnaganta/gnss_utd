@@ -13,6 +13,8 @@ import seaborn as sns
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_INPUT = ROOT_DIR / "3_code" / "results" / "analysis" / "shadow_tables" / "v1" / "shadow_table_per_signal.csv"
+DEFAULT_PHASE0_INPUT = ROOT_DIR / "3_code" / "results" / "Phase0" / "analysis" / "baseline_noise_by_condition.csv"
+DEFAULT_PHASE0_DATA_DIR = ROOT_DIR / "3_code" / "results" / "Phase0"
 DEFAULT_OUTPUT = ROOT_DIR / "3_code" / "results" / "analysis" / "physics_plots"
 
 
@@ -27,6 +29,95 @@ def numeric_order(values: pd.Series) -> list[float]:
 
 def safe_name(value: object) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", str(value)).strip("_").lower()
+
+
+def plot_phase0_elevation_by_condition(
+    input_path: Path, data_dir: Path, output_dir: Path
+) -> Path:
+    df = pd.read_csv(input_path)
+    required = {"condition", "satellite_signal"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(f"Missing required Phase 0 columns: {', '.join(sorted(missing))}")
+
+    elevation_frames = []
+    for condition in ("Calm", "Windy"):
+        for path in sorted((data_dir / condition).glob("*.csv")):
+            elevation_df = pd.read_csv(
+                path,
+                usecols=[
+                    "constellation",
+                    "satellite_id",
+                    "frequency_band",
+                    "elevation_degrees",
+                ],
+            )
+            elevation_df["condition"] = condition
+            elevation_df["satellite_signal"] = (
+                elevation_df["constellation"].astype(str).str.upper().str.strip()
+                + "-"
+                + elevation_df["satellite_id"].astype(str).str.strip()
+                + "-"
+                + elevation_df["frequency_band"].astype(str).str.upper().str.strip()
+            )
+            elevation_df["elevation_degrees"] = pd.to_numeric(
+                elevation_df["elevation_degrees"], errors="coerce"
+            )
+            elevation_frames.append(
+                elevation_df.dropna(subset=["elevation_degrees"])
+                .groupby(["condition", "satellite_signal"], as_index=False)[
+                    "elevation_degrees"
+                ]
+                .median()
+            )
+    if not elevation_frames:
+        raise FileNotFoundError(f"No Phase 0 Calm/Windy logs found in {data_dir}")
+
+    elevations = pd.concat(elevation_frames, ignore_index=True)
+    elevations = elevations.groupby(
+        ["condition", "satellite_signal"], as_index=False
+    )["elevation_degrees"].median()
+    plot_df = df[["condition", "satellite_signal"]].merge(
+        elevations, on=["condition", "satellite_signal"], how="inner"
+    )
+    plot_df = plot_df.dropna(subset=["condition", "elevation_degrees"])
+    if plot_df.empty:
+        raise ValueError("Phase 0: no baseline signals matched to elevations")
+
+    fig, ax = plt.subplots(figsize=(10, 7))
+    sns.boxplot(
+        ax=ax,
+        data=plot_df,
+        x="condition",
+        y="elevation_degrees",
+        order=["Calm", "Windy"],
+        showfliers=False,
+        color="lightgray",
+    )
+    sns.stripplot(
+        ax=ax,
+        data=plot_df,
+        x="condition",
+        y="elevation_degrees",
+        order=["Calm", "Windy"],
+        hue="condition",
+        hue_order=["Calm", "Windy"],
+        palette={"Calm": "tab:blue", "Windy": "tab:orange"},
+        alpha=0.65,
+        size=4,
+        jitter=0.2,
+        legend=False,
+    )
+    ax.set_xlabel("Weather condition")
+    ax.set_ylabel("Elevation (degrees)")
+    ax.set_title("Phase 0: Satellite elevation by weather condition")
+    ax.grid(True, axis="y", alpha=0.2)
+    fig.tight_layout()
+
+    output = output_dir / "phase0_elevation_by_condition.png"
+    fig.savefig(output, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    return output
 
 
 def plot_hit_or_miss(
@@ -59,7 +150,6 @@ def plot_hit_or_miss(
         hue="hit_status",
         hue_order=["Miss", "Hit"],
         palette={"Miss": "tab:orange", "Hit": "tab:blue"},
-        style="posture" if plot_df["posture"].nunique(dropna=True) > 1 else "side",
         s=32,
         alpha=0.65,
         edgecolor="white",
@@ -87,10 +177,10 @@ def plot_hit_or_miss(
 
     ax.set_xticks(distances)
     ax.set_xlim(min(distances) - 0.25, max(distances) + 0.25)
-    ax.set_xlabel("Distance (m; points slightly jittered horizontally)")
+    ax.set_xlabel("Distance (m)")
     ax.set_ylabel("Elevation (degrees)")
     ax.set_title(f"{phase}: GNSS signal hits and misses")
-    ax.legend(title="Status / marker", loc="best")
+    ax.legend(title="Hit status", loc="best")
     ax.grid(True, alpha=0.2)
 
     fig.tight_layout()
@@ -109,42 +199,45 @@ def plot_drop_depth(phase_df: pd.DataFrame, phase: str, output_dir: Path) -> Pat
         raise ValueError(f"{phase}: no usable drop-depth rows")
 
     distances = numeric_order(plot_df["d_m"])
-    scenario_col = (
-        "posture"
-        if plot_df["posture"].nunique(dropna=True) > 1
-        else "side"
-        if plot_df["side"].nunique(dropna=True) > 1
-        else "scenario"
-    )
+    scenario_col = "posture" if plot_df["posture"].nunique(dropna=True) > 1 else None
 
     fig, ax = plt.subplots(figsize=(12, 7))
+    boxplot_args = {
+        "hue": scenario_col,
+        "showfliers": False,
+    }
+    if scenario_col:
+        boxplot_args["palette"] = "Set2"
     sns.boxplot(
         ax=ax,
         data=plot_df,
         x="d_m",
         y="drop_depth_db",
         order=distances,
-        hue=scenario_col,
-        showfliers=False,
-        palette="Set2",
+        **boxplot_args,
     )
+    stripplot_args = {
+        "hue": scenario_col,
+        "dodge": bool(scenario_col),
+        "alpha": 0.25,
+        "size": 3,
+        "legend": False,
+    }
+    if scenario_col:
+        stripplot_args["palette"] = "dark:#222222"
     sns.stripplot(
         ax=ax,
         data=plot_df,
         x="d_m",
         y="drop_depth_db",
         order=distances,
-        hue=scenario_col,
-        dodge=True,
-        palette="dark:#222222",
-        alpha=0.25,
-        size=3,
-        legend=False,
+        **stripplot_args,
     )
     ax.set_xlabel("Distance (m)")
     ax.set_ylabel("Drop depth (dB)")
     ax.set_title(f"{phase}: Drop depth by distance")
-    ax.legend(title=scenario_col.replace("_", " ").title(), loc="best")
+    if scenario_col:
+        ax.legend(title=scenario_col.replace("_", " ").title(), loc="best")
     ax.grid(True, axis="y", alpha=0.2)
     fig.tight_layout()
 
@@ -156,9 +249,14 @@ def plot_drop_depth(phase_df: pd.DataFrame, phase: str, output_dir: Path) -> Pat
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Create hit/miss and drop-depth plots for every experimental phase."
+        description=(
+            "Create a Phase 0 elevation plot and hit/miss and drop-depth "
+            "plots for every experimental phase."
+        )
     )
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument("--phase0-baseline-input", type=Path, default=DEFAULT_PHASE0_INPUT)
+    parser.add_argument("--phase0-data-dir", type=Path, default=DEFAULT_PHASE0_DATA_DIR)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument(
         "--walker-height",
@@ -170,6 +268,10 @@ def main() -> None:
 
     if not args.input.exists():
         raise FileNotFoundError(f"Shadow table not found: {args.input}")
+    if not args.phase0_baseline_input.exists():
+        raise FileNotFoundError(f"Phase 0 baseline table not found: {args.phase0_baseline_input}")
+    if not args.phase0_data_dir.exists():
+        raise FileNotFoundError(f"Phase 0 data folder not found: {args.phase0_data_dir}")
     if args.walker_height <= 0:
         raise ValueError("--walker-height must be positive")
 
@@ -180,8 +282,13 @@ def main() -> None:
         raise ValueError(f"Missing required columns: {', '.join(sorted(missing))}")
 
     args.output.mkdir(parents=True, exist_ok=True)
-    plot_paths: list[Path] = []
-    
+    plot_paths: list[Path] = [
+        plot_phase0_elevation_by_condition(
+            args.phase0_baseline_input,
+            args.phase0_data_dir,
+            args.output,
+        )
+    ]
 
     phase_names = sorted(
         (str(value) for value in df["phase"].dropna().unique()),

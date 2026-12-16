@@ -29,3 +29,9 @@
 * **Activity:** Completed recording Session 3.
 * **Decided:** Plans for extending parser to read multiple files at a time.
 * **Next:** Upload all files, videos, and photos. Schedule and plan upcoming weeks.
+
+## Detector pipeline
+* Integrated session-aware 2-second GNSS features, versioned interval labels, and a configurable three-feature rule into the existing parser and analysis workflow.
+* Phase 0 Calm noise calibrates strict `drop > 3 * noise_std` satellite hits; Phase 0 Windy and Phases 4-5 are held out for testing. Pass windows use clean pre-event references, excluding all logged event intervals.
+* The detector output directory retains only `window_features.csv`, `detector_predictions.csv`, and the exploratory detection-rate versus false-alarms figure. The figure uses walking Phases 1–5 and both Phase 0 Calm and Windy baselines.
+* Held-out performance is limited by the available two positive session groups (Phases 4 and 5); the all-walking-phases curve is exploratory, not an independent test result.
