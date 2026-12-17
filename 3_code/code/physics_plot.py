@@ -110,7 +110,7 @@ def plot_phase0_elevation_by_condition(
     )
     ax.set_xlabel("Weather condition")
     ax.set_ylabel("Elevation (degrees)")
-    ax.set_title("Phase 0: Satellite elevation by weather condition")
+    ax.set_title("Phase 0: Satellite elevation by weather conditions (script: physics_plot.py)")
     ax.grid(True, axis="y", alpha=0.2)
     fig.tight_layout()
 
@@ -235,7 +235,7 @@ def plot_drop_depth(phase_df: pd.DataFrame, phase: str, output_dir: Path) -> Pat
     )
     ax.set_xlabel("Distance (m)")
     ax.set_ylabel("Drop depth (dB)")
-    ax.set_title(f"{phase}: Drop depth by distance")
+    ax.set_title(f"{phase}: Drop depth by distance (script: physics_plot.py)")
     if scenario_col:
         ax.legend(title=scenario_col.replace("_", " ").title(), loc="best")
     ax.grid(True, axis="y", alpha=0.2)
