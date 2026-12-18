@@ -1,0 +1,9 @@
+session_id,split,phases
+20261108_phase4_stop,test,Phase4
+20261108_phase5_height,test,Phase5
+Phase0_Windy,test,Phase0
+20261105_phase1_distance,tune,Phase1
+20261105_phase2_direction,tune,Phase2
+20261112_phase3_bodysize,tune,Phase3
+Phase0_Calm,tune,Phase0
+unassigned,unassigned,Phase1

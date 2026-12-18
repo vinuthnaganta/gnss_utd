@@ -16,6 +16,11 @@ from detector import (
 from detector_pipeline import (
     build_presence_false_alarm_curve,
     remove_unrequested_csvs,
+    summarize_detection_by_distance,
+)
+from physics_plot import (
+    summarize_phase0_drop_depths,
+    summarize_phase0_hit_miss,
 )
 
 
@@ -199,6 +204,50 @@ class WindowFeatureTests(unittest.TestCase):
         self.assertEqual(labeled.loc[1, "event_pass_ids"], "pass-1")
 
 
+class Phase0DropDepthSummaryTests(unittest.TestCase):
+    def test_summary_pairs_common_signals_and_uses_per_signal_medians(self):
+        drops = pd.DataFrame({
+            "condition": ["Calm", "Calm", "Windy", "Windy", "Calm", "Windy"],
+            "satellite_signal": [
+                "GPS-1-L1", "GPS-1-L1", "GPS-1-L1", "GPS-1-L1",
+                "GPS-2-L1", "GPS-3-L1",
+            ],
+            "drop_depth_db": [1.0, 3.0, 4.0, 6.0, 2.0, 5.0],
+        })
+
+        summary = summarize_phase0_drop_depths(drops)
+
+        self.assertEqual(summary["satellite_signal"].tolist(), ["GPS-1-L1"])
+        self.assertEqual(summary.loc[0, "calm_median_drop_depth_db"], 2.0)
+        self.assertEqual(summary.loc[0, "windy_median_drop_depth_db"], 5.0)
+        self.assertEqual(summary.loc[0, "windy_minus_calm_db"], 3.0)
+        self.assertEqual(summary.loc[0, "calm_evaluable_windows"], 2)
+        self.assertEqual(summary.loc[0, "windy_evaluable_windows"], 2)
+
+
+class Phase0HitMissSummaryTests(unittest.TestCase):
+    def test_summary_excludes_unevaluable_windows_from_rates(self):
+        drops = pd.DataFrame({
+            "condition": ["Calm"] * 3 + ["Windy"] * 4,
+            "is_hit": pd.Series(
+                [True, False, pd.NA, True, True, False, pd.NA],
+                dtype="boolean",
+            ),
+        })
+
+        summary = summarize_phase0_hit_miss(drops).set_index("condition")
+
+        self.assertEqual(summary.loc["Calm", "hit_count"], 1)
+        self.assertEqual(summary.loc["Calm", "miss_count"], 1)
+        self.assertEqual(summary.loc["Calm", "unevaluable_count"], 1)
+        self.assertEqual(summary.loc["Calm", "evaluable_windows"], 2)
+        self.assertEqual(summary.loc["Calm", "hit_rate_pct"], 50.0)
+        self.assertEqual(summary.loc["Windy", "hit_count"], 2)
+        self.assertEqual(summary.loc["Windy", "miss_count"], 1)
+        self.assertEqual(summary.loc["Windy", "unevaluable_count"], 1)
+        self.assertAlmostEqual(summary.loc["Windy", "hit_rate_pct"], 200 / 3)
+
+
 class OperatingCurveTests(unittest.TestCase):
     def test_curve_uses_walking_phases_one_to_five_and_both_phase0_sessions(self):
         rows = []
@@ -257,12 +306,142 @@ class OperatingCurveTests(unittest.TestCase):
         self.assertIn("Phase0_Calm_false_alarm_episodes", curve.columns)
         self.assertIn("Phase0_Windy_false_alarm_episodes", curve.columns)
 
+    def test_curve_uses_tuning_sessions_for_candidates_and_held_out_sessions_for_metrics(self):
+        rows = [
+            {
+                "phase": "Phase1",
+                "session_id": "tune-walking",
+                "source_file": "Phase1/tuning.csv",
+                "window_start": pd.Timestamp("2026-11-05T00:00:00Z"),
+                "label": 1,
+                "label_reason": "person_within_target_distance",
+                "evaluation_eligible": True,
+                "data_sufficient": True,
+                "hit_satellite_count": 1,
+                "max_cn0_drop_db": 3.0,
+                "sum_positive_drop_db": 4.0,
+                "split": "tune",
+            },
+            {
+                "phase": "Phase1",
+                "session_id": "tune-walking",
+                "source_file": "Phase1/tuning.csv",
+                "window_start": pd.Timestamp("2026-11-05T00:00:02Z"),
+                "label": 1,
+                "label_reason": "person_within_target_distance",
+                "evaluation_eligible": True,
+                "data_sufficient": True,
+                "hit_satellite_count": 2,
+                "max_cn0_drop_db": 8.0,
+                "sum_positive_drop_db": 20.0,
+                "split": "tune",
+            },
+            {
+                "phase": "Phase0",
+                "session_id": "Phase0_Calm",
+                "source_file": "Phase0/Calm/recording.csv",
+                "window_start": pd.Timestamp("2026-11-05T00:00:00Z"),
+                "label": 0,
+                "label_reason": "phase0_clean_baseline",
+                "evaluation_eligible": True,
+                "data_sufficient": True,
+                "hit_satellite_count": 0,
+                "max_cn0_drop_db": 0.0,
+                "sum_positive_drop_db": 0.0,
+                "split": "tune",
+            },
+        ]
+        tuning = pd.DataFrame(rows)
+        held_out = pd.DataFrame([
+            {
+                "phase": "Phase0",
+                "session_id": "Phase0_Windy",
+                "source_file": "Phase0/Windy/recording.csv",
+                "window_start": pd.Timestamp("2026-11-06T00:00:00Z")
+                + pd.Timedelta(seconds=2 * index),
+                "label": 0,
+                "label_reason": "phase0_clean_baseline",
+                "evaluation_eligible": True,
+                "data_sufficient": True,
+                "hit_satellite_count": hit_count,
+                "max_cn0_drop_db": largest_drop,
+                "sum_positive_drop_db": drop_sum,
+                "split": "test",
+            }
+            for index, (hit_count, largest_drop, drop_sum) in enumerate(
+                ((0, 0.0, 0.0), (2, 8.0, 20.0))
+            )
+        ] + [
+            {
+                "phase": "Phase4",
+                "session_id": "held-out-walking",
+                "source_file": "Phase4/recording.csv",
+                "window_start": pd.Timestamp("2026-11-06T00:01:00Z")
+                + pd.Timedelta(seconds=2 * index),
+                "label": 1,
+                "label_reason": "person_within_target_distance",
+                "evaluation_eligible": True,
+                "data_sufficient": True,
+                "hit_satellite_count": hit_count,
+                "max_cn0_drop_db": largest_drop,
+                "sum_positive_drop_db": drop_sum,
+                "split": "test",
+            }
+            for index, (hit_count, largest_drop, drop_sum) in enumerate(
+                ((1, 3.0, 4.0), (2, 8.0, 20.0))
+            )
+        ])
+
+        curve = build_presence_false_alarm_curve(
+            held_out,
+            tuning_features=tuning,
+        )
+
+        self.assertEqual(curve["walking_phases"].unique().tolist(), ["Phase4"])
+        self.assertEqual(curve["walking_positive_windows"].unique().tolist(), [2])
+        self.assertEqual(curve["phase0_sessions"].unique().tolist(), ["Phase0_Windy"])
+        self.assertAlmostEqual(
+            curve["phase0_valid_clean_hours"].iloc[0],
+            4 / 3600,
+        )
+        with self.assertRaisesRegex(ValueError, "overlap tuning sessions"):
+            build_presence_false_alarm_curve(
+                held_out,
+                tuning_features=pd.concat([tuning, held_out], ignore_index=True),
+            )
+
+    def test_detection_by_distance_is_cumulative_and_excludes_insufficient_rows(self):
+        predictions = pd.DataFrame({
+            "event_d_m": [0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 1.0],
+            "label": [1, 1, 1, 1, 1, 1, 1],
+            "prediction": [1, 0, 1, 0, 1, 0, 1],
+            "data_sufficient": [True, True, True, True, True, True, False],
+            "evaluation_eligible": [True, True, True, True, True, True, True],
+        })
+
+        metrics = summarize_detection_by_distance(predictions, target_distance_m=12.0)
+
+        self.assertEqual(metrics["windows_at_distance_m"].tolist(), [1, 1, 1, 1, 1, 1])
+        self.assertEqual(metrics["cumulative_presence_windows"].tolist(), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(metrics["cumulative_true_positives"].tolist(), [1, 1, 2, 2, 3, 3])
+        self.assertEqual(
+            metrics["detection_rate_at_distance_pct"].tolist(),
+            [100.0, 0.0, 100.0, 0.0, 100.0, 0.0],
+        )
+        self.assertEqual(
+            metrics["cumulative_detection_rate_pct"].tolist(),
+            [100.0, 50.0, 200 / 3, 50.0, 60.0, 50.0],
+        )
+
     def test_detector_output_cleanup_keeps_only_the_two_csvs(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             output_dir = Path(temporary_directory)
             (output_dir / "window_features.csv").write_text("feature\n", encoding="utf-8")
             (output_dir / "detector_predictions.csv").write_text(
                 "prediction\n", encoding="utf-8"
+            )
+            (output_dir / "threshold_sweep.csv").write_text(
+                "threshold\n", encoding="utf-8"
             )
             (output_dir / "metrics.csv").write_text("metric\n", encoding="utf-8")
             nested = output_dir / "figures"
@@ -276,7 +455,11 @@ class OperatingCurveTests(unittest.TestCase):
                          for path in output_dir.rglob("*.csv")}
             self.assertEqual(
                 csv_files,
-                {"window_features.csv", "detector_predictions.csv"},
+                {
+                    "window_features.csv",
+                    "detector_predictions.csv",
+                    "threshold_sweep.csv",
+                },
             )
             self.assertTrue((nested / "detection.png").is_file())
 

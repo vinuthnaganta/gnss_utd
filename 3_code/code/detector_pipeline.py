@@ -1,5 +1,7 @@
 import argparse
+import hashlib
 import logging
+import subprocess
 from pathlib import Path
 
 import matplotlib
@@ -28,6 +30,7 @@ BASELINE_PER_SESSION = (
 LABELS_ROOT = ROOT_DIR / "2_labels"
 OUTPUT_ROOT = RESULTS_ROOT / "analysis" / "detector"
 SIGNAL_ID_COLUMNS = ["constellation", "satellite_id", "frequency_band"]
+DISTANCE_CUTOFFS_M = (0.5, 1.0, 2.0, 4.0, 8.0, 12.0)
 SESSION_SPLITS = {
     "Phase0_Calm": "tune",
     "20261105_phase1_distance": "tune",
@@ -39,6 +42,47 @@ SESSION_SPLITS = {
 }
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+OUTPUT_CSVS = {
+    "baseline_statistics.csv",
+    "baseline_calibration.csv",
+    "window_features.csv",
+    "detector_predictions.csv",
+    "threshold_tuning.csv",
+    "threshold_sweep.csv",
+    "held_out_metrics.csv",
+    "phase_metrics.csv",
+    "distance_metrics.csv",
+    "detection_by_distance.csv",
+    "false_alarms_by_session.csv",
+    "pass_signal_summary.csv",
+    "session_splits.csv",
+    "time_alignment_qa.csv",
+    "evaluation_metadata.csv",
+    "limitations.csv",
+}
+
+
+def current_git_commit() -> str:
+    """Return this checkout's commit hash, or 'unavailable' outside a Git checkout."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT_DIR,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return "unavailable"
+    return result.stdout.strip() or "unavailable"
+
+
+def resolve_project_path(path: Path) -> Path:
+    """Resolve relative CLI paths from the repository root."""
+    if path.is_absolute():
+        return path
+    return (ROOT_DIR / path).resolve()
 
 
 def load_baseline_statistics(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -541,8 +585,27 @@ def tune_thresholds(tuning: pd.DataFrame) -> pd.DataFrame:
     return comparison
 
 
-def build_presence_false_alarm_curve(features: pd.DataFrame) -> pd.DataFrame:
-    """Compare walking detection with Phase 0 false alarms across rule thresholds."""
+def build_presence_false_alarm_curve(
+    features: pd.DataFrame,
+    tuning_features: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Evaluate threshold candidates on sessions excluded from threshold tuning."""
+    candidate_data = features if tuning_features is None else tuning_features
+    has_session_ids = (
+        tuning_features is not None
+        and "session_id" in features
+        and "session_id" in tuning_features
+    )
+    if has_session_ids:
+        evaluation_sessions = set(features["session_id"].dropna().astype(str))
+        tuning_sessions = set(tuning_features["session_id"].dropna().astype(str))
+        overlap = evaluation_sessions & tuning_sessions
+        if overlap:
+            raise ValueError(
+                "Threshold-curve evaluation sessions overlap tuning sessions: "
+                f"{sorted(overlap)}"
+            )
+
     phase_names = {f"Phase{phase}" for phase in range(1, 6)}
     eligible = (
         features["evaluation_eligible"].fillna(False).astype(bool)
@@ -553,7 +616,8 @@ def build_presence_false_alarm_curve(features: pd.DataFrame) -> pd.DataFrame:
     walking_positive = walking.loc[walking["label"].eq(1)].copy()
     if walking_positive.empty:
         raise ValueError(
-            "No evaluable person-present windows were found in walking Phases 1–5."
+            "No evaluable person-present windows were found in held-out walking "
+            "Phases 1–5."
         )
 
     phase0 = features.loc[
@@ -562,16 +626,19 @@ def build_presence_false_alarm_curve(features: pd.DataFrame) -> pd.DataFrame:
         & features["label_reason"].eq("phase0_clean_baseline")
         & eligible
     ].copy()
-    expected_sessions = {"Phase0_Calm", "Phase0_Windy"}
-    available_sessions = set(phase0["session_id"].astype(str).unique())
-    missing_sessions = expected_sessions - available_sessions
-    if missing_sessions:
-        raise ValueError(
-            "Both Phase 0 Calm and Windy clean windows are required for the "
-            f"false-alarm curve; missing: {sorted(missing_sessions)}."
-        )
+    if phase0.empty:
+        raise ValueError("No evaluable held-out Phase 0 clean windows were found.")
 
-    count_values, largest_values, sum_values = threshold_candidates(walking)
+    tuning_eligible = (
+        candidate_data["evaluation_eligible"].fillna(False).astype(bool)
+        & candidate_data["data_sufficient"].fillna(False).astype(bool)
+        & candidate_data["label"].notna()
+    )
+    tuning_walking = candidate_data.loc[
+        candidate_data["phase"].isin(phase_names) & tuning_eligible
+    ].copy()
+    count_values, largest_values, sum_values = threshold_candidates(tuning_walking)
+    phase0_sessions = sorted(phase0["session_id"].astype(str).unique())
     records = []
     for count_threshold in count_values:
         for largest_threshold in largest_values:
@@ -602,7 +669,9 @@ def build_presence_false_alarm_curve(features: pd.DataFrame) -> pd.DataFrame:
                 phase0_episodes = count_false_alarm_episodes(phase0_predictions)
                 record = {
                     **thresholds,
-                    "walking_phases": "Phase1;Phase2;Phase3;Phase4;Phase5",
+                    "walking_phases": ";".join(
+                        sorted(walking_positive["phase"].astype(str).unique())
+                    ),
                     "walking_positive_windows": len(valid_walking),
                     "true_positives": int(
                         valid_walking["prediction"].eq(1).sum()
@@ -611,14 +680,14 @@ def build_presence_false_alarm_curve(features: pd.DataFrame) -> pd.DataFrame:
                         valid_walking["prediction"].eq(0).sum()
                     ),
                     "detection_rate_pct": detection_rate,
-                    "phase0_sessions": "Phase0_Calm;Phase0_Windy",
+                    "phase0_sessions": ";".join(phase0_sessions),
                     "phase0_false_alarm_episodes": phase0_episodes,
                     "phase0_valid_clean_hours": phase0_hours,
                     "false_alarms_per_hour": (
                         phase0_episodes / phase0_hours if phase0_hours else np.nan
                     ),
                 }
-                for session_id in sorted(expected_sessions):
+                for session_id in phase0_sessions:
                     session = phase0_predictions.loc[
                         phase0_predictions["session_id"].astype(str).eq(session_id)
                     ]
@@ -658,6 +727,64 @@ def summarize_groups(data: pd.DataFrame, group_column: str) -> pd.DataFrame:
     for value, group in data.groupby(group_column, dropna=False, sort=True):
         metrics = calculate_metrics(group)
         records.append({group_column: value, **metrics})
+    return pd.DataFrame(records)
+
+
+def summarize_detection_by_distance(
+    test_predictions: pd.DataFrame,
+    target_distance_m: float,
+    distances_m: tuple[float, ...] = DISTANCE_CUTOFFS_M,
+) -> pd.DataFrame:
+    """Measure held-out detection rate for valid event windows within each distance."""
+    required = {
+        "event_d_m",
+        "label",
+        "prediction",
+        "data_sufficient",
+        "evaluation_eligible",
+    }
+    missing = required - set(test_predictions.columns)
+    if missing:
+        raise ValueError(
+            f"Distance evaluation input is missing: {sorted(missing)}"
+        )
+
+    events = test_predictions.copy()
+    events["event_d_m"] = pd.to_numeric(events["event_d_m"], errors="coerce")
+    usable = (
+        events["event_d_m"].notna()
+        & events["label"].eq(1)
+        & events["prediction"].notna()
+        & events["data_sufficient"].fillna(False).astype(bool)
+        & events["evaluation_eligible"].fillna(False).astype(bool)
+    )
+    events = events.loc[usable]
+
+    records = []
+    for distance in distances_m:
+        effective_distance = min(float(distance), target_distance_m)
+        within_distance = events.loc[events["event_d_m"].le(effective_distance)]
+        true_positives = int(within_distance["prediction"].eq(1).sum())
+        total = len(within_distance)
+        exact_distance = events.loc[
+            np.isclose(events["event_d_m"], distance, atol=1e-6)
+        ]
+        exact_true_positives = int(exact_distance["prediction"].eq(1).sum())
+        exact_total = len(exact_distance)
+        records.append({
+            "distance_threshold_m": distance,
+            "effective_distance_m": effective_distance,
+            "windows_at_distance_m": exact_total,
+            "true_positives_at_distance": exact_true_positives,
+            "false_negatives_at_distance": exact_total - exact_true_positives,
+            "detection_rate_at_distance_pct": safe_percent(
+                exact_true_positives, exact_total
+            ),
+            "cumulative_presence_windows": total,
+            "cumulative_true_positives": true_positives,
+            "cumulative_false_negatives": total - true_positives,
+            "cumulative_detection_rate_pct": safe_percent(true_positives, total),
+        })
     return pd.DataFrame(records)
 
 
@@ -711,9 +838,8 @@ def save_csv(data: pd.DataFrame, path: Path) -> None:
 
 
 def remove_unrequested_csvs(output_dir: Path) -> None:
-    allowed = {"window_features.csv", "detector_predictions.csv"}
     for path in output_dir.rglob("*.csv"):
-        if path.parent == output_dir and path.name in allowed:
+        if path.parent == output_dir and path.name in OUTPUT_CSVS:
             continue
         if path.is_file():
             path.unlink()
@@ -724,6 +850,18 @@ def plot_threshold_tradeoff(comparison: pd.DataFrame, out: Path) -> None:
     valid = comparison.dropna(
         subset=["detection_rate_pct", "false_alarms_per_hour", "f1_pct"]
     )
+    walking_phases = sorted({
+        phase
+        for value in comparison.get("walking_phases", pd.Series(dtype="string")).dropna()
+        for phase in str(value).split(";")
+        if phase
+    })
+    phase0_sessions = sorted({
+        session
+        for value in comparison.get("phase0_sessions", pd.Series(dtype="string")).dropna()
+        for session in str(value).split(";")
+        if session
+    })
     if not valid.empty:
         points = ax.scatter(
             valid["false_alarms_per_hour"],
@@ -745,13 +883,15 @@ def plot_threshold_tradeoff(comparison: pd.DataFrame, out: Path) -> None:
         xlabel="False-alarm episodes per hour",
         ylabel="Detection rate (%)",
         title=(
-            "Detection Rate vs. False Alarms per Hour (detector_pipeline.py)\n"
-            "Walking Phases 1–5"
+            "Held-Out Detection Rate vs. False Alarms per Hour (detector_pipeline.py)\n"
+            f"Walking: {'; '.join(walking_phases)} | "
+            f"Phase 0: {'; '.join(phase0_sessions)}"
         ),
     )
     ax.grid(True, alpha=0.25)
     fig.tight_layout()
     fig.savefig(out, dpi=180)
+    fig.savefig(out.with_suffix(".pdf"))
     plt.close(fig)
 
 
@@ -1027,7 +1167,10 @@ def run_pipeline(
         "min_sum_positive_drop_db": float(selected["min_sum_positive_drop_db"]),
     }
     predictions = predict_presence(features, **selected_thresholds)
-    curve_results = build_presence_false_alarm_curve(features)
+    curve_results = build_presence_false_alarm_curve(
+        testing,
+        tuning_features=tuning,
+    )
     test_metrics = calculate_metrics(
         predictions.loc[predictions["split"].eq("test")]
     )
@@ -1051,6 +1194,10 @@ def run_pipeline(
             **calculate_metrics(group),
         })
     distance_metrics = pd.DataFrame(distance_metric_rows)
+    detection_by_distance = summarize_detection_by_distance(
+        test,
+        target_distance_m=target_distance_m,
+    )
 
     comparison["selected"] = False
     comparison.loc[0, "selected"] = True
@@ -1084,6 +1231,22 @@ def run_pipeline(
             "false_alarms_per_hour": episodes / hours if hours else np.nan,
         })
     false_alarm_by_session = pd.DataFrame(clean_session_rows)
+    held_out_metric_rows = [
+        {
+            "group_type": "overall",
+            "group": "held_out_test_sessions",
+            **test_metrics,
+        }
+    ]
+    held_out_metric_rows.extend(
+        {
+            "group_type": "phase",
+            "group": str(row["phase"]),
+            **{key: value for key, value in row.items() if key != "phase"},
+        }
+        for row in phase_metrics.to_dict("records")
+    )
+    held_out_metrics = pd.DataFrame(held_out_metric_rows)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     figures_dir = output_dir / "figures"
@@ -1124,6 +1287,18 @@ def run_pipeline(
     )
     save_csv(feature_export, output_dir / "window_features.csv")
     save_csv(predictions, output_dir / "detector_predictions.csv")
+    save_csv(baseline_stats, output_dir / "baseline_statistics.csv")
+    save_csv(calibration, output_dir / "baseline_calibration.csv")
+    save_csv(comparison, output_dir / "threshold_tuning.csv")
+    save_csv(curve_results, output_dir / "threshold_sweep.csv")
+    save_csv(held_out_metrics, output_dir / "held_out_metrics.csv")
+    save_csv(phase_metrics, output_dir / "phase_metrics.csv")
+    save_csv(distance_metrics, output_dir / "distance_metrics.csv")
+    save_csv(detection_by_distance, output_dir / "detection_by_distance.csv")
+    save_csv(false_alarm_by_session, output_dir / "false_alarms_by_session.csv")
+    save_csv(session_splits, output_dir / "session_splits.csv")
+    save_csv(alignment, output_dir / "time_alignment_qa.csv")
+    save_csv(pass_signals, output_dir / "pass_signal_summary.csv")
 
     obsolete_figures = (
         "test_confusion_matrix.png",
@@ -1142,7 +1317,6 @@ def run_pipeline(
         curve_results,
         figures_dir / "detection_rate_vs_false_alarms_per_hour.png",
     )
-    remove_unrequested_csvs(output_dir)
 
     positive_test_sessions = test.loc[
         test["label"].eq(1) & test["evaluation_eligible"].fillna(False),
@@ -1204,6 +1378,41 @@ def run_pipeline(
             ),
         },
     ])
+    save_csv(limitations, output_dir / "limitations.csv")
+
+    metadata = pd.DataFrame([{
+        "git_commit": current_git_commit(),
+        "detector_script_sha256": hashlib.sha256(
+            Path(__file__).read_bytes()
+        ).hexdigest(),
+        "label_version": labels_path.parent.name,
+        "label_file": labels_path.name,
+        "baseline_file": baseline_path.name,
+        "output_version": output_dir.name,
+        "window_seconds": WINDOW_SECONDS,
+        "target_distance_m": target_distance_m,
+        "distance_cutoffs_m": ";".join(
+            f"{distance:g}" for distance in DISTANCE_CUTOFFS_M
+        ),
+        "baseline_calibration": "Phase0_Calm only",
+        "session_split_strategy": "preassigned whole sessions; tune/test",
+        "tuning_sessions": ";".join(
+            sorted(tuning["session_id"].dropna().astype(str).unique())
+        ),
+        "held_out_test_sessions": ";".join(
+            sorted(testing["session_id"].dropna().astype(str).unique())
+        ),
+        "excluded_event_flag_markers": "disturbed;failed",
+        "selected_min_hit_satellites": selected_thresholds["min_hit_satellites"],
+        "selected_min_largest_drop_db": selected_thresholds["min_largest_drop_db"],
+        "selected_min_sum_positive_drop_db": selected_thresholds[
+            "min_sum_positive_drop_db"
+        ],
+    }])
+    save_csv(metadata, output_dir / "evaluation_metadata.csv")
+    remove_unrequested_csvs(output_dir)
+
+    print(f"Git commit: {metadata.loc[0, 'git_commit']}")
     print("Selected rule thresholds (chosen on tuning sessions only):")
     print(
         f"  hit satellites >= {selected_thresholds['min_hit_satellites']}; "
@@ -1217,7 +1426,11 @@ def run_pipeline(
         f"Time alignment review flags: {int(alignment['alignment_status'].eq('review_lag_over_1s').sum())} "
         f"of {len(alignment)} passes"
     )
-    print(f"Versioned detector outputs: {output_dir.relative_to(ROOT_DIR)}")
+    try:
+        display_output_dir = output_dir.relative_to(ROOT_DIR)
+    except ValueError:
+        display_output_dir = output_dir
+    print(f"Versioned detector outputs: {display_output_dir}")
 
 
 def main() -> None:
@@ -1246,11 +1459,16 @@ def main() -> None:
         raise ValueError("--target-distance-m must be non-negative.")
     if args.walker_height_m <= 0:
         raise ValueError("--walker-height-m must be positive.")
-    labels_path = args.labels or LABELS_ROOT / args.label_version / "labels.csv"
-    output_dir = args.output or OUTPUT_ROOT / args.output_version
+    labels_path = resolve_project_path(
+        args.labels or LABELS_ROOT / args.label_version / "labels.csv"
+    )
+    baseline_path = resolve_project_path(args.baseline)
+    output_dir = resolve_project_path(
+        args.output or OUTPUT_ROOT / args.output_version
+    )
     run_pipeline(
         labels_path=labels_path,
-        baseline_path=args.baseline,
+        baseline_path=baseline_path,
         output_dir=output_dir,
         target_distance_m=args.target_distance_m,
         walker_height_m=args.walker_height_m,

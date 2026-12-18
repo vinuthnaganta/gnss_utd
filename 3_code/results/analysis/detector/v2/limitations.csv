@@ -1,0 +1,7 @@
+finding,value,interpretation
+independent_positive_test_sessions,2,Only two held-out positive session groups are available; generalization claims are limited.
+held_out_test_distances_m,1;2;4,Distances absent here have no independent held-out test data.
+baseline_noise_calibration,Phase0_Calm only,The held-out Phase0_Windy session is excluded from noise calibration and is used for clean-condition false-alarm evaluation.
+phase0_metadata,windy session metadata file missing; calm metadata timing inconsistent,Phase 0 recording identity and condition are taken from the parsed Phase0/Calm and Phase0/Windy paths; source metadata discrepancies remain visible and are not used to shift timestamps.
+time_alignment,6,"Passes with first strict 3-sigma drops more than one second after logged start are flagged in time_alignment_qa.csv, not silently shifted."
+unassigned_recording_sessions,1,Recordings without a documented split are retained but excluded from tuning and final test metrics.

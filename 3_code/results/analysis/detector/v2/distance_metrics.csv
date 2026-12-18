@@ -1,0 +1,7 @@
+phase,distance_m,true_positives,true_negatives,false_positives,false_negatives,detection_rate_pct,precision_pct,accuracy_pct,f1_pct,false_alarm_episodes,valid_clean_hours,false_alarms_per_hour,phase0_false_alarm_episodes,phase0_clean_hours,phase0_false_alarms_per_hour,evaluated_windows
+Phase4,1.0,28,0,0,13,68.29268292682927,100.0,68.29268292682927,81.15942028985508,0,0.0,,0,0.0,,41
+Phase4,2.0,16,0,0,27,37.2093023255814,100.0,37.2093023255814,54.23728813559322,0,0.0,,0,0.0,,43
+Phase4,4.0,16,0,0,28,36.36363636363637,100.0,36.36363636363637,53.33333333333333,0,0.0,,0,0.0,,44
+Phase5,1.0,9,0,0,6,60.0,100.0,60.0,75.0,0,0.0,,0,0.0,,15
+Phase5,2.0,16,0,0,0,100.0,100.0,100.0,100.0,0,0.0,,0,0.0,,16
+Phase5,4.0,16,0,0,0,100.0,100.0,100.0,100.0,0,0.0,,0,0.0,,16
