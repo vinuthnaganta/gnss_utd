@@ -190,14 +190,16 @@ def make_pass_plot(label,window_s,output_dir,min_baseline_samples,baseline_thres
         elev = item["median_elevation_deg"]
         drop = item["drop_depth_db"]
         group = item["group"]
-
+        is_hit = item["is_hit"] or (item["drop_depth_db"] >= 2.5)
         ax.plot(
             group["t_rel_s"],
             group["relative_cn0_db"],
             color=cmap(norm(elev)),
-            linewidth=1.6,
+            linewidth=1.9 if is_hit else 0.9,
+            alpha=0.95 if is_hit else 0.30,
+            zorder=3 if is_hit else 1,
             marker=".",
-            markersize=3,
+            markersize=3 if is_hit else 0,
             label=f"{item['signal']} | elev {elev:.0f}° | drop {drop:.1f} dB",
         )
     pass_start_rel = (pass_start - closest).total_seconds()
@@ -217,7 +219,6 @@ def make_pass_plot(label,window_s,output_dir,min_baseline_samples,baseline_thres
         title=title,
     )
     ax.grid(True, alpha=0.25)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), fontsize=7.5, ncol=3, frameon=True)
 
     cbar = fig.colorbar(mpl.cm.ScalarMappable(norm=norm, cmap=cmap), ax=ax, pad=0.02)
     cbar.set_label("Median satellite elevation in plotted window (degrees)")
@@ -253,11 +254,11 @@ def main():
         description="Generate event aligned GNSS C/N0 plots.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--version", default="v1", help="Label version folder")
+    parser.add_argument("--version", default="v2", help="Label version folder")
     parser.add_argument("--window", type=float, default=20.0, help="Seconds before/after closest approach")
-    parser.add_argument("--min-baseline-samples", type=int, default=2, help="Minimum pre-pass observations per signal")
+    parser.add_argument("--min-baseline-samples", type=int, default=8, help="Minimum pre-pass observations per signal")
     parser.add_argument("--include-invalid", action="store_true", help="Include passes marked invalid in labels.csv")
-    parser.add_argument("--all-satellites", action="store_true", help="Plot all signals, not just hit signals (>3x noise)")
+    parser.add_argument("--all-satellites", action="store_true", default=True, help="Plot all signals, not just hit signals (>3x noise)")
     parser.add_argument("--limit", type=int, default=0, help="Process only first N passes (0 = all)")
     parser.add_argument(
         "--baseline",
